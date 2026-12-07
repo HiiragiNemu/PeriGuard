@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
@@ -19,13 +20,15 @@ namespace PeriGuard
     {
         public const int WH_MOUSE_LL = 14;
         public const int WM_INPUT = 0x00FF;
+        public const int WM_TIMER = 0x0113;
+        public const int WM_MOUSEMOVE = 0x0200;
         public const int WM_LBUTTONDOWN = 0x0201;
         public const int WM_LBUTTONUP = 0x0202;
         public const int WM_RBUTTONDOWN = 0x0204;
         public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MBUTTONDOWN = 0x0207;
         public const int WM_MBUTTONUP = 0x0208;
-        public const int WM_MOUSEMOVE = 0x0200;
+        public const int WM_APP_STOP_HOOK = 0x8001;
 
         public const uint LLMHF_INJECTED = 0x00000001;
         public const uint LLMHF_LOWER_IL_INJECTED = 0x00000002;
@@ -185,11 +188,23 @@ namespace PeriGuard
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForSystem();
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern uint RegisterWindowMessage(string lpString);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool KillTimer(IntPtr hWnd, UIntPtr uIDEvent);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
@@ -217,6 +232,9 @@ namespace PeriGuard
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        public static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr GetModuleHandle(string lpModuleName);
@@ -311,16 +329,38 @@ namespace PeriGuard
             }
             catch { }
         }
+
+        public static void ApplyDarkTheme(IntPtr hwnd, string theme = "DarkMode_Explorer")
+        {
+            try { SetWindowTheme(hwnd, theme, null); } catch { }
+        }
+
+        public static float DetectDpiScale(IntPtr hwnd)
+        {
+            try
+            {
+                uint d = hwnd != IntPtr.Zero ? GetDpiForWindow(hwnd) : GetDpiForSystem();
+                if (d >= 96 && d <= 480) return d / 96.0f;
+            }
+            catch { }
+            try
+            {
+                using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                    if (g.DpiX >= 96) return g.DpiX / 96.0f;
+            }
+            catch { }
+            return 1.0f;
+        }
     }
 
     internal enum DeviceKind { Mouse, Keyboard, Peripheral }
 
     internal sealed class PeripheralDevice
     {
-        public string Key;          // Stable ID (e.g. "razer:00A4", "logi:C539:1", "asus:1ACE:2")
-        public string Brand;        // "Razer", "Logitech", "ASUS ROG", "Bluetooth"
+        public string Key;
+        public string Brand;
         public string Name;
-        public string ShortTag;     // "雷蛇", "罗技", "ROG", "蓝牙"
+        public string ShortTag;
         public DeviceKind Kind;
         public Color BrandColor;
         public int Percent = -1;
@@ -328,9 +368,30 @@ namespace PeriGuard
         public bool Online;
         public int VoltageMv;
         public int PeakVoltageMv;
-        public string FactoryCapacityNote; // Reference mAh spec
+        public string FactoryCapacityNote;
         public DateTime LastSeen = DateTime.MinValue;
         public bool LowBatteryNotified;
+
+        public PeripheralDevice Clone()
+        {
+            return new PeripheralDevice
+            {
+                Key = Key,
+                Brand = Brand,
+                Name = Name,
+                ShortTag = ShortTag,
+                Kind = Kind,
+                BrandColor = BrandColor,
+                Percent = Percent,
+                Charging = Charging,
+                Online = Online,
+                VoltageMv = VoltageMv,
+                PeakVoltageMv = PeakVoltageMv,
+                FactoryCapacityNote = FactoryCapacityNote,
+                LastSeen = LastSeen,
+                LowBatteryNotified = LowBatteryNotified
+            };
+        }
     }
 
     internal static class PeripheralScanner
@@ -516,12 +577,12 @@ namespace PeriGuard
         {
             string nl = (name ?? "").ToLowerInvariant();
             if (pid == 0x00A4 || nl.Contains("dock pro") || nl.Contains("basilisk"))
-                return "出厂参考 ~550 mAh LiPo（无线 HID 不提供实际容量寄存器）";
+                return "参考规格 ~550 mAh LiPo · 仅上报电量 % 与充电状态";
             if (nl.Contains("viper") || nl.Contains("deathadder"))
-                return "出厂参考 ~300 mAh LiPo（无线 HID 不提供实际容量寄存器）";
+                return "参考规格 ~300 mAh LiPo · 仅上报电量 % 与充电状态";
             if (nl.Contains("keyboard") || nl.Contains("blackwidow") || nl.Contains("deathstalker"))
-                return "出厂参考 ~3000-4000 mAh LiPo（无线 HID 不提供实际容量寄存器）";
-            return "无线 HID 协议仅上报电量 % 与充电状态";
+                return "参考规格 ~3000-4000 mAh LiPo · 仅上报电量 % 与充电状态";
+            return "无线 HID 协议上报电量 % 与充电状态";
         }
 
         private static void PollRazerDevices(List<HidInfo> all, Dictionary<string, PeripheralDevice> map)
@@ -550,7 +611,7 @@ namespace PeriGuard
                         if (!map.TryGetValue(key, out dev))
                         {
                             string dispName = string.IsNullOrEmpty(e.ProductName) ? string.Format("Razer Wireless ({0:X4})", e.Pid) : e.ProductName;
-                            if (e.Pid == 0x00A4) dispName = "Razer 鼠标 (经 Mouse Dock Pro)";
+                            if (e.Pid == 0x00A4) dispName = "Razer 鼠标 (Mouse Dock Pro)";
                             bool isKbd = dispName.IndexOf("Keyboard", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                          dispName.IndexOf("BlackWidow", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                          dispName.IndexOf("DeathStalker", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -561,7 +622,7 @@ namespace PeriGuard
                                 Name = dispName,
                                 ShortTag = "雷蛇",
                                 Kind = isKbd ? DeviceKind.Keyboard : DeviceKind.Mouse,
-                                BrandColor = Color.FromArgb(92, 230, 110),
+                                BrandColor = Color.FromArgb(98, 240, 125),
                                 FactoryCapacityNote = GuessRazerCapacity(e.Pid, dispName)
                             };
                             map[key] = dev;
@@ -621,12 +682,12 @@ namespace PeriGuard
         {
             string nl = (name ?? "").ToLowerInvariant();
             if (nl.Contains("g502") || nl.Contains("superlight") || nl.Contains("g pro"))
-                return "出厂标称 240 mAh 3.7V LiPo（充满正常电压 ~4180mV，可借峰值电压观察老化）";
+                return "标称 240 mAh 3.7V LiPo · 满电参考 ~4180 mV";
             if (nl.Contains("mx master"))
-                return "出厂标称 500 mAh LiPo（无线 HID 不提供实际容量寄存器）";
+                return "标称 500 mAh LiPo · HID++ 实时监测";
             if (nl.Contains("g915") || nl.Contains("mx keys"))
-                return "出厂标称 1500 mAh LiPo（无线 HID 不提供实际容量寄存器）";
-            return "HID++ 协议上报实时电量/电压（不支持读取设计容量 mAh）";
+                return "标称 1500 mAh LiPo · HID++ 实时监测";
+            return "HID++ 协议上报实时电量与电芯电压";
         }
 
         private static void PollLogitechDevices(List<HidInfo> all, Dictionary<string, PeripheralDevice> map)
@@ -647,11 +708,9 @@ namespace PeriGuard
                         var ping = HidppXfer(h, slot, 0x00, 0x01, new byte[] { 0x00, 0x00, 0xAA });
                         if (ping == null || ping[2] != 0x00)
                         {
-                            // Mark previously known slot offline if sleeping
                             string offKey = string.Format("logi:{0:X4}:{1}", e.Pid, slot);
                             PeripheralDevice existing;
                             if (map.TryGetValue(offKey, out existing)) existing.Online = false;
-                            if (slot >= 2 && slot != 0xFF && ping != null && ping[2] == 0x8F) continue;
                             continue;
                         }
 
@@ -695,13 +754,12 @@ namespace PeriGuard
                                 Name = devName,
                                 ShortTag = "罗技",
                                 Kind = kind,
-                                BrandColor = Color.FromArgb(90, 200, 250),
+                                BrandColor = Color.FromArgb(96, 206, 255),
                                 FactoryCapacityNote = GuessLogiCapacity(devName)
                             };
                             map[key] = dev;
                         }
 
-                        // Query 0x1004 -> 0x1000 -> 0x1001
                         bool gotBat = false;
                         var r1004 = HidppXfer(h, slot, 0x00, 0x00, new byte[] { 0x10, 0x04 });
                         if (r1004 != null && r1004[2] == 0x00 && r1004[4] > 0)
@@ -752,7 +810,7 @@ namespace PeriGuard
                                 }
                             }
                         }
-                        if (slot == 1 && e.Pid == 0xC539) break; // Single-device LIGHTSPEED dongle
+                        if (slot == 1 && e.Pid == 0xC539) break;
                     }
                 }
                 finally { Native.CloseHandle(h); }
@@ -774,13 +832,17 @@ namespace PeriGuard
                 {
                     foreach (byte rid in rids)
                     {
-                        if (e.Pid == 0x1ACE && rid == 0x01) continue; // Omni Receiver itself (no battery)
+                        if (e.Pid == 0x1ACE && rid == 0x01) continue;
 
-                        // Try 0x12 0x01 (ASUS ROG wireless keyboard exact % + mV telemetry)
                         var pkt1 = new byte[e.OutputLen];
                         pkt1[0] = rid; pkt1[1] = 0x12; pkt1[2] = 0x01;
-                        var r1 = OverlappedWriteRead(h, pkt1, e.InputLen, r =>
-                            r[0] == rid && ((r[1] == 0x12 && r[2] == 0x01) || (r[1] == 0xFF && r[2] == 0xAA)), 350);
+                        byte[] r1 = null;
+                        for (int attempt = 0; attempt < 2 && r1 == null; attempt++)
+                        {
+                            r1 = OverlappedWriteRead(h, pkt1, e.InputLen, r =>
+                                r[0] == rid && ((r[1] == 0x12 && r[2] == 0x01) || (r[1] == 0xFF && r[2] == 0xAA)), 380);
+                            if (r1 == null && attempt == 0) Thread.Sleep(30);
+                        }
 
                         if (r1 != null && r1[1] == 0x12 && r1[2] == 0x01)
                         {
@@ -805,10 +867,10 @@ namespace PeriGuard
                                         Name = name,
                                         ShortTag = "ROG",
                                         Kind = isKbd ? DeviceKind.Keyboard : DeviceKind.Mouse,
-                                        BrandColor = Color.FromArgb(255, 122, 89),
+                                        BrandColor = Color.FromArgb(255, 130, 96),
                                         FactoryCapacityNote = isKbd
-                                            ? "出厂参考 2000-4000 mAh LiPo（实时读取精准电芯电压 mV 与 %）"
-                                            : "出厂参考 ~300-500 mAh LiPo（实时读取电量 %）"
+                                            ? "参考规格 2000-4000 mAh LiPo · 实时精准电量与电压"
+                                            : "参考规格 ~300-500 mAh LiPo · 实时读取电量 %"
                                     };
                                     map[key] = dev;
                                 }
@@ -825,7 +887,6 @@ namespace PeriGuard
                             }
                         }
 
-                        // Fallback: 0x12 0x07 (ASUS ROG wireless mice battery query)
                         var pkt7 = new byte[e.OutputLen];
                         pkt7[0] = rid; pkt7[1] = 0x12; pkt7[2] = 0x07;
                         var r7 = OverlappedWriteRead(h, pkt7, e.InputLen, r =>
@@ -844,8 +905,8 @@ namespace PeriGuard
                                     Name = name,
                                     ShortTag = "ROG",
                                     Kind = DeviceKind.Mouse,
-                                    BrandColor = Color.FromArgb(255, 122, 89),
-                                    FactoryCapacityNote = "出厂参考 ~300-500 mAh LiPo（无线 HID 不提供实际容量寄存器）"
+                                    BrandColor = Color.FromArgb(255, 130, 96),
+                                    FactoryCapacityNote = "参考规格 ~300-500 mAh LiPo · 实时读取电量 %"
                                 };
                                 map[key] = dev;
                             }
@@ -931,327 +992,44 @@ namespace PeriGuard
         }
     }
 
-    internal sealed class DashboardForm : Form
+    // ---------------- DEDICATED MOUSE HOOK ENGINE (ISOLATED THREAD, ZERO UI DEADLOCK) ----------------
+    internal sealed class MouseHookEngine : IDisposable
     {
-        private readonly PeriGuardContext _ctx;
-        private readonly FlowLayoutPanel _cardsPanel;
-        private readonly ComboBox _cbDragTarget;
-        private readonly ComboBox _cbDebounceTarget;
-        private readonly CheckBox _chkIndividualIcons;
-        private readonly CheckBox _chkAutoStart;
-        private readonly Label _lblFooter;
-        private bool _updatingControls;
+        private static readonly UIntPtr TIMER_MID_HOLD = new UIntPtr(1);
+        private const uint MidHoldDelayMs = 180;
+        private const int ClickBounceMs = 65;
 
-        public DashboardForm(PeriGuardContext ctx)
-        {
-            _ctx = ctx;
-            Text = "PeriGuard — 无线外设电量 & 鼠标增强控制面板";
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(560, 610);
-            BackColor = Color.FromArgb(20, 23, 30);
-            ForeColor = Color.FromArgb(235, 240, 248);
-            Font = new Font("Microsoft YaHei UI", 9.5f);
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-
-            var header = new Panel { Dock = DockStyle.Top, Height = 56, BackColor = Color.FromArgb(27, 31, 41), Padding = new Padding(16, 10, 16, 8) };
-            var title = new Label { Text = "PeriGuard 外设管家", Font = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold), ForeColor = Color.White, AutoSize = true, Location = new Point(16, 8) };
-            var sub = new Label { Text = "零雷云 / 零 G HUB / 零奥创 · 原生 HID 实时电量 + 中键拖动 + 微动防抖", Font = new Font("Microsoft YaHei UI", 8.2f), ForeColor = Color.FromArgb(148, 163, 184), AutoSize = true, Location = new Point(16, 33) };
-            var btnRefresh = MakeBtn("立即刷新", 88, 28);
-            btnRefresh.Location = new Point(456, 14);
-            btnRefresh.Click += (s, e) => _ctx.TriggerPollAsync();
-            header.Controls.AddRange(new Control[] { title, sub, btnRefresh });
-
-            _cardsPanel = new FlowLayoutPanel
-            {
-                Location = new Point(14, 66),
-                Size = new Size(532, 282),
-                AutoScroll = true,
-                FlowDirection = FlowDirection.TopDown,
-                WrapContents = false,
-                BackColor = Color.FromArgb(20, 23, 30)
-            };
-
-            // Settings card
-            var settingsBox = new Panel
-            {
-                Location = new Point(14, 356),
-                Size = new Size(532, 212),
-                BackColor = Color.FromArgb(28, 32, 42),
-                Padding = new Padding(14)
-            };
-
-            var secTitle = new Label { Text = "输入增强与托盘设置", Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), ForeColor = Color.FromArgb(120, 220, 160), Location = new Point(14, 10), AutoSize = true };
-
-            var lblDrag = new Label { Text = "按住滚轮中键 = 左键拖动：", Location = new Point(14, 42), AutoSize = true, ForeColor = Color.FromArgb(220, 226, 236) };
-            _cbDragTarget = new ComboBox { Location = new Point(210, 38), Width = 304, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(38, 44, 58), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
-            PopulateTargetCombo(_cbDragTarget);
-            _cbDragTarget.SelectedIndexChanged += (s, e) =>
-            {
-                if (_updatingControls) return;
-                _ctx.SetDragTarget(GetComboTarget(_cbDragTarget));
-            };
-
-            var lblDeb = new Label { Text = "左右键微动老化防抖 (防连击/断触)：", Location = new Point(14, 76), AutoSize = true, ForeColor = Color.FromArgb(220, 226, 236) };
-            _cbDebounceTarget = new ComboBox { Location = new Point(242, 72), Width = 272, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(38, 44, 58), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
-            PopulateTargetCombo(_cbDebounceTarget);
-            _cbDebounceTarget.SelectedIndexChanged += (s, e) =>
-            {
-                if (_updatingControls) return;
-                _ctx.SetDebounceTarget(GetComboTarget(_cbDebounceTarget));
-            };
-
-            _chkIndividualIcons = new CheckBox
-            {
-                Text = "托盘独立大数字彩色图标（类似 Hard Disk Sentinel，每个设备单独一格）",
-                Location = new Point(14, 110),
-                AutoSize = true,
-                ForeColor = Color.FromArgb(225, 232, 242)
-            };
-            _chkIndividualIcons.CheckedChanged += (s, e) =>
-            {
-                if (_updatingControls) return;
-                _ctx.SetIndividualTrayIcons(_chkIndividualIcons.Checked);
-            };
-
-            _chkAutoStart = new CheckBox
-            {
-                Text = "开机自动启动 PeriGuard（静默驻留任务栏托盘）",
-                Location = new Point(14, 138),
-                AutoSize = true,
-                ForeColor = Color.FromArgb(225, 232, 242)
-            };
-            _chkAutoStart.CheckedChanged += (s, e) =>
-            {
-                if (_updatingControls) return;
-                _ctx.SetAutoStart(_chkAutoStart.Checked);
-            };
-
-            var btnPinHint = MakeBtn("固定托盘图标不折叠 (^)", 172, 28);
-            btnPinHint.Location = new Point(14, 170);
-            btnPinHint.Click += (s, e) =>
-            {
-                try { Process.Start(new ProcessStartInfo("ms-settings:taskbar") { UseShellExecute = true }); } catch { }
-            };
-
-            var btnHide = MakeBtn("最小化到托盘", 110, 28);
-            btnHide.Location = new Point(296, 170);
-            btnHide.Click += (s, e) => Hide();
-
-            var btnExit = MakeBtn("彻底退出", 96, 28);
-            btnExit.BackColor = Color.FromArgb(140, 46, 52);
-            btnExit.Location = new Point(418, 170);
-            btnExit.Click += (s, e) => _ctx.ExitCleanly();
-
-            settingsBox.Controls.AddRange(new Control[] { secTitle, lblDrag, _cbDragTarget, lblDeb, _cbDebounceTarget, _chkIndividualIcons, _chkAutoStart, btnPinHint, btnHide, btnExit });
-
-            _lblFooter = new Label
-            {
-                Text = "提示：短按滚轮中键仍保留原中键点击；按住 >170ms 或拖动 >5px 自动变左键拖动。",
-                Location = new Point(16, 578),
-                AutoSize = true,
-                Font = new Font("Microsoft YaHei UI", 8.2f),
-                ForeColor = Color.FromArgb(130, 145, 165)
-            };
-
-            Controls.AddRange(new Control[] { header, _cardsPanel, settingsBox, _lblFooter });
-
-            HandleCreated += (s, e) => Native.EnableDarkTitleBar(Handle);
-            FormClosing += (s, e) =>
-            {
-                if (e.CloseReason == CloseReason.UserClosing)
-                {
-                    e.Cancel = true;
-                    Hide();
-                }
-            };
-        }
-
-        private static Button MakeBtn(string text, int w, int h)
-        {
-            return new Button
-            {
-                Text = text,
-                Size = new Size(w, h),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(46, 55, 72),
-                ForeColor = Color.White,
-                Cursor = Cursors.Hand
-            };
-        }
-
-        private static void PopulateTargetCombo(ComboBox cb)
-        {
-            cb.Items.Clear();
-            cb.Items.Add("仅 Logitech 罗技鼠标 (VID_046D)");
-            cb.Items.Add("仅 Razer 雷蛇鼠标 (VID_1532)");
-            cb.Items.Add("仅 ASUS ROG 鼠标 (VID_0B05)");
-            cb.Items.Add("全部鼠标生效");
-            cb.Items.Add("关闭此功能");
-        }
-
-        private static string GetComboTarget(ComboBox cb)
-        {
-            switch (cb.SelectedIndex)
-            {
-                case 0: return "VID_046D";
-                case 1: return "VID_1532";
-                case 2: return "VID_0B05";
-                case 3: return "ALL";
-                default: return "OFF";
-            }
-        }
-
-        private static void SelectComboTarget(ComboBox cb, string target)
-        {
-            if (target == "VID_046D") cb.SelectedIndex = 0;
-            else if (target == "VID_1532") cb.SelectedIndex = 1;
-            else if (target == "VID_0B05") cb.SelectedIndex = 2;
-            else if (target == "ALL") cb.SelectedIndex = 3;
-            else cb.SelectedIndex = 4;
-        }
-
-        public void RefreshView(List<PeripheralDevice> devices)
-        {
-            _updatingControls = true;
-            SelectComboTarget(_cbDragTarget, _ctx.DragTarget);
-            SelectComboTarget(_cbDebounceTarget, _ctx.DebounceTarget);
-            _chkIndividualIcons.Checked = _ctx.IndividualTrayIcons;
-            _chkAutoStart.Checked = _ctx.IsAutoStartEnabled();
-            _updatingControls = false;
-
-            _cardsPanel.SuspendLayout();
-            _cardsPanel.Controls.Clear();
-
-            if (devices.Count == 0)
-            {
-                _cardsPanel.Controls.Add(new Label
-                {
-                    Text = "暂未检测到受支持的无线鼠标/键盘（点击右上角“立即刷新”或晃动唤醒设备）",
-                    ForeColor = Color.FromArgb(160, 170, 185),
-                    AutoSize = true,
-                    Padding = new Padding(8, 24, 8, 8)
-                });
-            }
-            else
-            {
-                foreach (var d in devices)
-                {
-                    var card = new Panel
-                    {
-                        Size = new Size(508, 84),
-                        Margin = new Padding(0, 0, 0, 8),
-                        BackColor = Color.FromArgb(30, 35, 46)
-                    };
-
-                    var accent = new Panel { Dock = DockStyle.Left, Width = 5, BackColor = d.BrandColor };
-                    card.Controls.Add(accent);
-
-                    string kindTxt = d.Kind == DeviceKind.Keyboard ? "键盘" : (d.Kind == DeviceKind.Mouse ? "鼠标" : "外设");
-                    var lblName = new Label
-                    {
-                        Text = string.Format("[{0} {1}]  {2}", d.Brand, kindTxt, d.Name),
-                        Font = new Font("Microsoft YaHei UI", 9.8f, FontStyle.Bold),
-                        ForeColor = Color.White,
-                        Location = new Point(16, 8),
-                        AutoSize = true
-                    };
-
-                    string pctText = d.Percent >= 0 ? (d.Percent + "%") : "--";
-                    Color pctColor = d.Charging ? Color.FromArgb(255, 215, 70) : (d.Percent >= 0 && d.Percent <= 15 ? Color.FromArgb(255, 90, 90) : d.BrandColor);
-                    var lblPct = new Label
-                    {
-                        Text = pctText + (d.Charging ? " ⚡" : (d.Online ? "" : " 休眠")),
-                        Font = new Font("Segoe UI", 14f, FontStyle.Bold),
-                        ForeColor = pctColor,
-                        Location = new Point(406, 6),
-                        Size = new Size(94, 28),
-                        TextAlign = ContentAlignment.MiddleRight
-                    };
-
-                    // Progress bar background & fill
-                    var barBg = new Panel { Location = new Point(16, 36), Size = new Size(478, 8), BackColor = Color.FromArgb(48, 54, 68) };
-                    int fillW = d.Percent >= 0 ? (int)Math.Round(478.0 * d.Percent / 100.0) : 0;
-                    var barFill = new Panel { Location = new Point(0, 0), Size = new Size(fillW, 8), BackColor = pctColor };
-                    barBg.Controls.Add(barFill);
-
-                    string voltInfo = d.VoltageMv > 0
-                        ? string.Format("实时电压: {0} mV（历史峰值: {1} mV） | ", d.VoltageMv, Math.Max(d.VoltageMv, d.PeakVoltageMv))
-                        : "";
-                    var lblSub = new Label
-                    {
-                        Text = voltInfo + d.FactoryCapacityNote,
-                        Font = new Font("Microsoft YaHei UI", 8.0f),
-                        ForeColor = Color.FromArgb(148, 163, 184),
-                        Location = new Point(16, 52),
-                        Size = new Size(480, 26)
-                    };
-
-                    card.Controls.AddRange(new Control[] { lblName, lblPct, barBg, lblSub });
-                    _cardsPanel.Controls.Add(card);
-                }
-            }
-
-            _cardsPanel.ResumeLayout();
-        }
-    }
-
-    internal sealed class PeriGuardContext : ApplicationContext
-    {
-        private const string RegKeyPath = @"Software\PeriGuard";
-        private const string PeaksKeyPath = @"Software\PeriGuard\Peaks";
-        private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string AppName = "PeriGuard";
-
-        public static readonly uint WM_SHOW_PERIGUARD = Native.RegisterWindowMessage("PeriGuard_ShowDashboard_Msg");
-
-        private readonly RawInputWindow _rawWin;
-        private readonly Control _uiInvoker;
-        private readonly DashboardForm _dashboard;
-        private readonly Dictionary<string, PeripheralDevice> _devices = new Dictionary<string, PeripheralDevice>();
-        private readonly Dictionary<string, NotifyIcon> _perDeviceIcons = new Dictionary<string, NotifyIcon>();
-        private NotifyIcon _mainTray;
-        private readonly ContextMenuStrip _trayMenu;
-
-        private readonly System.Windows.Forms.Timer _pollTimer;
-        private readonly System.Windows.Forms.Timer _midHoldTimer;
-        private readonly System.Windows.Forms.Timer _leftUpDebounceTimer;
-        private readonly System.Windows.Forms.Timer _rightUpDebounceTimer;
-
-        private readonly Dictionary<IntPtr, string> _rawDevCache = new Dictionary<IntPtr, string>();
-        private volatile string _lastMouseDevName = "";
-
+        private Thread _thread;
+        private readonly ManualResetEventSlim _ready = new ManualResetEventSlim(false);
+        private IntPtr _sinkHwnd = IntPtr.Zero;
         private IntPtr _hookId = IntPtr.Zero;
         private Native.LowLevelMouseProc _hookProc;
-        private int _pollingFlag = 0;
+        private readonly Dictionary<IntPtr, string> _rawDevCache = new Dictionary<IntPtr, string>();
+        private volatile string _lastMouseDevName = "";
+        private volatile string _dragTarget = "VID_046D";
+        private volatile string _debounceTarget = "VID_046D";
+        private readonly int _moveThresholdPx;
 
-        public string DragTarget { get; private set; }
-        public string DebounceTarget { get; private set; }
-        public bool IndividualTrayIcons { get; private set; }
-
-        // Middle-hold drag state
+        // Middle-hold drag state (only touched on hook thread)
         private bool _midPending;
         private bool _midDragging;
         private Native.POINT _midDownPt;
-        private const int MidHoldDelayMs = 170;
-        private const int MidMoveThresholdPx = 5;
 
-        // Microswitch debounce state
-        private const int ClickBounceMs = 55;
-        private const int HoldDropBounceMs = 42;
-        private bool _leftPendingUp;
-        private bool _rightPendingUp;
-        private long _lastLeftRealUpTick;
-        private long _lastRightRealUpTick;
+        // Pure zero-delay bounce filter state (NEVER delays or swallows real WM_LBUTTONUP / WM_RBUTTONUP!)
+        private int _lastLeftUpTick = unchecked(Environment.TickCount - 10000);
+        private int _lastRightUpTick = unchecked(Environment.TickCount - 10000);
+        private bool _swallowNextLeftUp;
+        private int _swallowLeftUpDeadline;
+        private bool _swallowNextRightUp;
+        private int _swallowRightUpDeadline;
 
-        private sealed class RawInputWindow : NativeWindow
+        private sealed class HookSinkWindow : NativeWindow
         {
-            private readonly PeriGuardContext _owner;
-            public RawInputWindow(PeriGuardContext owner)
+            private readonly MouseHookEngine _owner;
+            public HookSinkWindow(MouseHookEngine owner)
             {
                 _owner = owner;
-                CreateHandle(new CreateParams { Caption = "PeriGuardRawInputSink" });
+                CreateHandle(new CreateParams { Caption = "PeriGuardMouseHookSink" });
                 var rid = new Native.RAWINPUTDEVICE[1];
                 rid[0].usUsagePage = 0x01;
                 rid[0].usUsage = 0x02;
@@ -1266,210 +1044,78 @@ namespace PeriGuard
                 {
                     _owner.OnRawInput(m.LParam);
                 }
-                else if (m.Msg == (int)WM_SHOW_PERIGUARD)
+                else if (m.Msg == Native.WM_TIMER && m.WParam == (IntPtr)TIMER_MID_HOLD.ToUInt64())
                 {
-                    _owner.ShowDashboard();
+                    _owner.OnMidHoldTimer();
+                }
+                else if (m.Msg == Native.WM_APP_STOP_HOOK)
+                {
+                    _owner.TeardownOnThread();
+                    Application.ExitThread();
+                    return;
                 }
                 base.WndProc(ref m);
             }
         }
 
-        private readonly Thread _wakeListenerThread;
-        private readonly EventWaitHandle _wakeEvent;
-        private volatile bool _exiting;
-
-        public PeriGuardContext(bool startMinimized, EventWaitHandle wakeEvent)
+        public MouseHookEngine(float dpiScale)
         {
-            _wakeEvent = wakeEvent;
-            DragTarget = "VID_046D";
-            DebounceTarget = "VID_046D";
-            IndividualTrayIcons = true;
-            LoadSettings();
+            _moveThresholdPx = Math.Max(6, (int)Math.Round(5.0 * dpiScale));
+        }
 
-            _uiInvoker = new Control();
-            var h = _uiInvoker.Handle;
-            _rawWin = new RawInputWindow(this);
-            _trayMenu = BuildTrayMenu();
-            _dashboard = new DashboardForm(this);
+        public void SetTargets(string dragTarget, string debounceTarget)
+        {
+            _dragTarget = dragTarget ?? "OFF";
+            _debounceTarget = debounceTarget ?? "OFF";
+        }
 
-            _wakeListenerThread = new Thread(() =>
+        public void Start()
+        {
+            if (_thread != null) return;
+            _thread = new Thread(ThreadMain) { IsBackground = true, Name = "PeriGuardMouseHook" };
+            _thread.SetApartmentState(ApartmentState.STA);
+            _thread.Start();
+            _ready.Wait(2000);
+        }
+
+        private void ThreadMain()
+        {
+            var sink = new HookSinkWindow(this);
+            _sinkHwnd = sink.Handle;
+            _hookProc = HookCallback;
+            using (var proc = Process.GetCurrentProcess())
+            using (var mod = proc.MainModule)
             {
-                while (!_exiting)
-                {
-                    if (_wakeEvent.WaitOne(500) && !_exiting)
-                    {
-                        try
-                        {
-                            if (_uiInvoker != null && _uiInvoker.IsHandleCreated && !_uiInvoker.IsDisposed)
-                                _uiInvoker.BeginInvoke((Action)ShowDashboard);
-                        }
-                        catch { }
-                    }
-                }
-            }) { IsBackground = true };
-            _wakeListenerThread.Start();
-
-            _midHoldTimer = new System.Windows.Forms.Timer { Interval = MidHoldDelayMs };
-            _midHoldTimer.Tick += (s, e) =>
-            {
-                _midHoldTimer.Stop();
-                if (_midPending && !_midDragging) StartMiddleLeftDrag();
-            };
-
-            _leftUpDebounceTimer = new System.Windows.Forms.Timer { Interval = HoldDropBounceMs };
-            _leftUpDebounceTimer.Tick += (s, e) =>
-            {
-                _leftUpDebounceTimer.Stop();
-                if (_leftPendingUp)
-                {
-                    _leftPendingUp = false;
-                    _lastLeftRealUpTick = Environment.TickCount;
-                    Native.SendMouseFlag(Native.MOUSEEVENTF_LEFTUP);
-                }
-            };
-
-            _rightUpDebounceTimer = new System.Windows.Forms.Timer { Interval = HoldDropBounceMs };
-            _rightUpDebounceTimer.Tick += (s, e) =>
-            {
-                _rightUpDebounceTimer.Stop();
-                if (_rightPendingUp)
-                {
-                    _rightPendingUp = false;
-                    _lastRightRealUpTick = Environment.TickCount;
-                    Native.SendMouseFlag(Native.MOUSEEVENTF_RIGHTUP);
-                }
-            };
-
-            EnsureMainTrayIcon();
-            InstallHook();
-
-            _pollTimer = new System.Windows.Forms.Timer { Interval = 30000 };
-            _pollTimer.Tick += (s, e) => TriggerPollAsync();
-            _pollTimer.Start();
-            TriggerPollAsync();
-
-            if (!startMinimized)
-            {
-                ShowDashboard();
+                _hookId = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _hookProc, Native.GetModuleHandle(mod.ModuleName), 0);
             }
-        }
-
-        private ContextMenuStrip BuildTrayMenu()
-        {
-            var m = new ContextMenuStrip();
-            m.Items.Add(new ToolStripMenuItem("打开 PeriGuard 控制面板", null, (s, e) => ShowDashboard()) { Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold) });
-            m.Items.Add(new ToolStripMenuItem("立即刷新全部外设电量", null, (s, e) => TriggerPollAsync()));
-            m.Items.Add(new ToolStripSeparator());
-            m.Items.Add(new ToolStripMenuItem("固定托盘图标（打开任务栏设置）", null, (s, e) =>
-            {
-                try { Process.Start(new ProcessStartInfo("ms-settings:taskbar") { UseShellExecute = true }); } catch { }
-            }));
-            m.Items.Add(new ToolStripSeparator());
-            m.Items.Add(new ToolStripMenuItem("退出 PeriGuard", null, (s, e) => ExitCleanly()));
-            return m;
-        }
-
-        private void EnsureMainTrayIcon()
-        {
-            if (_mainTray != null) return;
-            _mainTray = new NotifyIcon { Visible = true, Text = "PeriGuard 正在读取外设电量...", ContextMenuStrip = _trayMenu };
-            _mainTray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowDashboard(); };
-            SetTrayIconBitmap(_mainTray, RenderBadgeTile("--", Color.FromArgb(92, 230, 110), false, false));
-        }
-
-        public void ShowDashboard()
-        {
-            _dashboard.RefreshView(GetOrderedDevices());
-            if (!_dashboard.Visible) _dashboard.Show();
-            if (_dashboard.WindowState == FormWindowState.Minimized) _dashboard.WindowState = FormWindowState.Normal;
-            _dashboard.Activate();
-        }
-
-        public void SetDragTarget(string target) { ReleaseAnyDrag(); DragTarget = target; SaveSettings(); }
-        public void SetDebounceTarget(string target) { ReleaseAnyDrag(); DebounceTarget = target; SaveSettings(); }
-        public void SetIndividualTrayIcons(bool val)
-        {
-            IndividualTrayIcons = val;
-            SaveSettings();
-            UpdateUi();
-        }
-
-        private void LoadSettings()
-        {
+            _ready.Set();
             try
             {
-                using (var k = Registry.CurrentUser.OpenSubKey(RegKeyPath))
-                {
-                    if (k != null)
-                    {
-                        DragTarget = Convert.ToString(k.GetValue("DragTarget", "VID_046D"));
-                        DebounceTarget = Convert.ToString(k.GetValue("DebounceTarget", "VID_046D"));
-                        IndividualTrayIcons = Convert.ToInt32(k.GetValue("IndividualTrayIcons", 1)) != 0;
-                    }
-                }
+                Application.Run();
             }
-            catch { }
+            finally
+            {
+                TeardownOnThread();
+                if (sink.Handle != IntPtr.Zero) sink.DestroyHandle();
+                _sinkHwnd = IntPtr.Zero;
+            }
         }
 
-        private void SaveSettings()
+        private void TeardownOnThread()
         {
-            try
+            if (_sinkHwnd != IntPtr.Zero)
+                Native.KillTimer(_sinkHwnd, TIMER_MID_HOLD);
+            if (_midDragging)
             {
-                using (var k = Registry.CurrentUser.CreateSubKey(RegKeyPath))
-                {
-                    if (k != null)
-                    {
-                        k.SetValue("DragTarget", DragTarget ?? "VID_046D");
-                        k.SetValue("DebounceTarget", DebounceTarget ?? "VID_046D");
-                        k.SetValue("IndividualTrayIcons", IndividualTrayIcons ? 1 : 0, RegistryValueKind.DWord);
-                    }
-                }
+                _midDragging = false;
+                Native.SendMouseFlag(Native.MOUSEEVENTF_LEFTUP);
             }
-            catch { }
-        }
-
-        private void LoadAndSavePeaks()
-        {
-            try
+            _midPending = false;
+            if (_hookId != IntPtr.Zero)
             {
-                using (var k = Registry.CurrentUser.CreateSubKey(PeaksKeyPath))
-                {
-                    if (k == null) return;
-                    foreach (var d in _devices.Values)
-                    {
-                        if (d.VoltageMv <= 0) continue;
-                        int saved = Convert.ToInt32(k.GetValue(d.Key, 0));
-                        int best = Math.Max(saved, Math.Max(d.VoltageMv, d.PeakVoltageMv));
-                        d.PeakVoltageMv = best;
-                        if (best > saved) k.SetValue(d.Key, best, RegistryValueKind.DWord);
-                    }
-                }
+                Native.UnhookWindowsHookEx(_hookId);
+                _hookId = IntPtr.Zero;
             }
-            catch { }
-        }
-
-        public bool IsAutoStartEnabled()
-        {
-            try
-            {
-                using (var k = Registry.CurrentUser.OpenSubKey(RunKeyPath))
-                    return k != null && k.GetValue(AppName) != null;
-            }
-            catch { return false; }
-        }
-
-        public void SetAutoStart(bool enable)
-        {
-            try
-            {
-                using (var k = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
-                {
-                    if (k == null) return;
-                    if (enable) k.SetValue(AppName, "\"" + Application.ExecutablePath + "\" --minimized");
-                    else k.DeleteValue(AppName, false);
-                }
-            }
-            catch { }
         }
 
         private void OnRawInput(IntPtr hRawInput)
@@ -1513,30 +1159,15 @@ namespace PeriGuard
             return _lastMouseDevName.IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private void InstallHook()
+        private void OnMidHoldTimer()
         {
-            _hookProc = HookCallback;
-            using (var proc = Process.GetCurrentProcess())
-            using (var mod = proc.MainModule)
+            if (_sinkHwnd != IntPtr.Zero) Native.KillTimer(_sinkHwnd, TIMER_MID_HOLD);
+            if (_midPending && !_midDragging)
             {
-                _hookId = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _hookProc, Native.GetModuleHandle(mod.ModuleName), 0);
+                _midPending = false;
+                _midDragging = true;
+                Native.SendMouseFlag(Native.MOUSEEVENTF_LEFTDOWN);
             }
-        }
-
-        private void StartMiddleLeftDrag()
-        {
-            _midPending = false;
-            _midDragging = true;
-            Native.SendMouseFlag(Native.MOUSEEVENTF_LEFTDOWN);
-        }
-
-        private void ReleaseAnyDrag()
-        {
-            _midHoldTimer.Stop();
-            _midPending = false;
-            if (_midDragging) { _midDragging = false; Native.SendMouseFlag(Native.MOUSEEVENTF_LEFTUP); }
-            if (_leftPendingUp) { _leftUpDebounceTimer.Stop(); _leftPendingUp = false; Native.SendMouseFlag(Native.MOUSEEVENTF_LEFTUP); }
-            if (_rightPendingUp) { _rightUpDebounceTimer.Stop(); _rightPendingUp = false; Native.SendMouseFlag(Native.MOUSEEVENTF_RIGHTUP); }
         }
 
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -1549,40 +1180,44 @@ namespace PeriGuard
 
                 int msg = wParam.ToInt32();
 
-                // 1) Middle-hold => Left-drag
-                if (DragTarget != "OFF")
+                // 1) Middle-Hold => Left-Drag (short tap stays standard middle click)
+                string dt = _dragTarget;
+                if (dt != "OFF")
                 {
-                    if (msg == Native.WM_MBUTTONDOWN && MatchesTarget(DragTarget))
+                    if (msg == Native.WM_MBUTTONDOWN && MatchesTarget(dt))
                     {
                         _midPending = true;
                         _midDragging = false;
                         _midDownPt = info.pt;
-                        _midHoldTimer.Stop();
-                        _midHoldTimer.Start();
+                        if (_sinkHwnd != IntPtr.Zero)
+                            Native.SetTimer(_sinkHwnd, TIMER_MID_HOLD, MidHoldDelayMs, IntPtr.Zero);
                         return (IntPtr)1;
                     }
                     else if (msg == Native.WM_MOUSEMOVE && _midPending && !_midDragging)
                     {
-                        if (Math.Abs(info.pt.x - _midDownPt.x) >= MidMoveThresholdPx || Math.Abs(info.pt.y - _midDownPt.y) >= MidMoveThresholdPx)
+                        if (Math.Abs(info.pt.x - _midDownPt.x) >= _moveThresholdPx ||
+                            Math.Abs(info.pt.y - _midDownPt.y) >= _moveThresholdPx)
                         {
-                            _midHoldTimer.Stop();
-                            StartMiddleLeftDrag();
+                            if (_sinkHwnd != IntPtr.Zero) Native.KillTimer(_sinkHwnd, TIMER_MID_HOLD);
+                            _midPending = false;
+                            _midDragging = true;
+                            Native.SendMouseFlag(Native.MOUSEEVENTF_LEFTDOWN);
                         }
                     }
                     else if (msg == Native.WM_MBUTTONUP)
                     {
                         if (_midDragging)
                         {
+                            if (_sinkHwnd != IntPtr.Zero) Native.KillTimer(_sinkHwnd, TIMER_MID_HOLD);
                             _midDragging = false;
                             _midPending = false;
-                            _midHoldTimer.Stop();
                             Native.SendMouseFlag(Native.MOUSEEVENTF_LEFTUP);
                             return (IntPtr)1;
                         }
                         if (_midPending)
                         {
+                            if (_sinkHwnd != IntPtr.Zero) Native.KillTimer(_sinkHwnd, TIMER_MID_HOLD);
                             _midPending = false;
-                            _midHoldTimer.Stop();
                             Native.SendMouseFlag(Native.MOUSEEVENTF_MIDDLEDOWN);
                             Native.SendMouseFlag(Native.MOUSEEVENTF_MIDDLEUP);
                             return (IntPtr)1;
@@ -1590,31 +1225,943 @@ namespace PeriGuard
                     }
                 }
 
-                // 2) Microswitch software debounce (Left & Right)
-                if (DebounceTarget != "OFF" && MatchesTarget(DebounceTarget))
+                // 2) Zero-Latency Double-Click Microswitch Bounce Filter (NEVER delays real WM_LBUTTONUP/WM_RBUTTONUP!)
+                string dbt = _debounceTarget;
+                if (dbt != "OFF" && MatchesTarget(dbt))
                 {
-                    long now = Environment.TickCount;
+                    int now = Environment.TickCount;
                     if (msg == Native.WM_LBUTTONDOWN)
                     {
-                        if (_leftPendingUp) { _leftUpDebounceTimer.Stop(); _leftPendingUp = false; return (IntPtr)1; }
-                        if (unchecked(now - _lastLeftRealUpTick) < ClickBounceMs) return (IntPtr)1;
+                        if (unchecked(now - _lastLeftUpTick) < ClickBounceMs)
+                        {
+                            _swallowNextLeftUp = true;
+                            _swallowLeftUpDeadline = unchecked(now + 120);
+                            return (IntPtr)1;
+                        }
+                        _swallowNextLeftUp = false;
                     }
                     else if (msg == Native.WM_LBUTTONUP)
                     {
-                        _leftPendingUp = true; _leftUpDebounceTimer.Stop(); _leftUpDebounceTimer.Start(); return (IntPtr)1;
+                        if (_swallowNextLeftUp && unchecked(now - _swallowLeftUpDeadline) < 0)
+                        {
+                            _swallowNextLeftUp = false;
+                            _lastLeftUpTick = now;
+                            return (IntPtr)1;
+                        }
+                        _swallowNextLeftUp = false;
+                        _lastLeftUpTick = now;
+                        // Pass real WM_LBUTTONUP straight through immediately!
                     }
                     else if (msg == Native.WM_RBUTTONDOWN)
                     {
-                        if (_rightPendingUp) { _rightUpDebounceTimer.Stop(); _rightPendingUp = false; return (IntPtr)1; }
-                        if (unchecked(now - _lastRightRealUpTick) < ClickBounceMs) return (IntPtr)1;
+                        if (unchecked(now - _lastRightUpTick) < ClickBounceMs)
+                        {
+                            _swallowNextRightUp = true;
+                            _swallowRightUpDeadline = unchecked(now + 120);
+                            return (IntPtr)1;
+                        }
+                        _swallowNextRightUp = false;
                     }
                     else if (msg == Native.WM_RBUTTONUP)
                     {
-                        _rightPendingUp = true; _rightUpDebounceTimer.Stop(); _rightUpDebounceTimer.Start(); return (IntPtr)1;
+                        if (_swallowNextRightUp && unchecked(now - _swallowRightUpDeadline) < 0)
+                        {
+                            _swallowNextRightUp = false;
+                            _lastRightUpTick = now;
+                            return (IntPtr)1;
+                        }
+                        _swallowNextRightUp = false;
+                        _lastRightUpTick = now;
+                        // Pass real WM_RBUTTONUP straight through immediately!
                     }
                 }
             }
             return Native.CallNextHookEx(_hookId, nCode, wParam, lParam);
+        }
+
+        public void Dispose()
+        {
+            IntPtr h = _sinkHwnd;
+            if (h != IntPtr.Zero)
+            {
+                Native.PostMessage(h, Native.WM_APP_STOP_HOOK, IntPtr.Zero, IntPtr.Zero);
+            }
+            if (_thread != null && _thread.IsAlive)
+            {
+                _thread.Join(1000);
+            }
+            _ready.Dispose();
+        }
+    }
+
+    // ---------------- MODERN CUSTOM CONTROLS (DPI-EXACT, ZERO CLIPPING) ----------------
+    internal static class DrawHelpers
+    {
+        public static GraphicsPath RoundedRect(Rectangle r, int radius)
+        {
+            var path = new GraphicsPath();
+            int d = Math.Max(2, Math.Min(radius * 2, Math.Min(r.Width, r.Height)));
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    internal sealed class RoundedCard : Panel
+    {
+        public Color FillColor = Color.FromArgb(26, 31, 43);
+        public Color BorderColor = Color.FromArgb(46, 55, 74);
+        public int Radius = 10;
+
+        public RoundedCard()
+        {
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+            BackColor = Color.FromArgb(18, 21, 28);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var path = DrawHelpers.RoundedRect(rect, Radius))
+            using (var fill = new SolidBrush(FillColor))
+            using (var pen = new Pen(BorderColor, 1f))
+            {
+                e.Graphics.FillPath(fill, path);
+                e.Graphics.DrawPath(pen, path);
+            }
+        }
+    }
+
+    internal sealed class ModernButton : Control
+    {
+        private bool _hover;
+        private bool _down;
+        public Color NormalBg;
+        public Color HoverBg;
+        public Color BorderColor;
+        public int Radius;
+
+        public ModernButton(string text, int w, int h, Color bg, Color hoverBg, Color borderColor, int radius, Font font)
+        {
+            Text = text;
+            Size = new Size(w, h);
+            NormalBg = bg;
+            HoverBg = hoverBg;
+            BorderColor = borderColor;
+            Radius = radius;
+            Font = font;
+            ForeColor = Color.White;
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _down = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { if (_down) { _down = false; Invalidate(); } base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            Color bg = _down ? ControlPaint.Dark(NormalBg, 0.08f) : (_hover ? HoverBg : NormalBg);
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var path = DrawHelpers.RoundedRect(rect, Radius))
+            using (var br = new SolidBrush(bg))
+            using (var pen = new Pen(BorderColor, 1f))
+            {
+                g.FillPath(br, path);
+                g.DrawPath(pen, path);
+            }
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    internal sealed class ModernComboBox : ComboBox
+    {
+        public ModernComboBox(Font font, int itemHeight)
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList;
+            DrawMode = DrawMode.OwnerDrawFixed;
+            FlatStyle = FlatStyle.Standard;
+            Font = font;
+            ItemHeight = itemHeight;
+            BackColor = Color.FromArgb(35, 42, 58);
+            ForeColor = Color.FromArgb(240, 245, 252);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Native.ApplyDarkTheme(Handle, "DarkMode_CFD");
+        }
+
+        protected override void OnDrawItem(DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= Items.Count) return;
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            bool editBox = (e.State & DrawItemState.ComboBoxEdit) != 0;
+            Color bg = editBox
+                ? Color.FromArgb(35, 42, 58)
+                : (selected ? Color.FromArgb(56, 78, 118) : Color.FromArgb(30, 36, 49));
+            using (var br = new SolidBrush(bg))
+                e.Graphics.FillRectangle(br, e.Bounds);
+
+            var textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(10, e.Bounds.Width - 12), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, Items[e.Index].ToString(), Font, textRect, Color.FromArgb(240, 245, 252),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    internal sealed class DeviceCardControl : Control
+    {
+        private readonly PeripheralDevice _dev;
+        private readonly float _dpi;
+        private readonly Font _fName;
+        private readonly Font _fBadge;
+        private readonly Font _fPct;
+        private readonly Font _fSub;
+
+        private int S(int px) { return (int)Math.Round(px * _dpi); }
+
+        public DeviceCardControl(PeripheralDevice dev, float dpi, int width, Font fName, Font fBadge, Font fPct, Font fSub)
+        {
+            _dev = dev;
+            _dpi = dpi;
+            _fName = fName;
+            _fBadge = fBadge;
+            _fPct = fPct;
+            _fSub = fSub;
+            Size = new Size(width, S(78));
+            Margin = new Padding(0, 0, 0, S(8));
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.FromArgb(18, 21, 28);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            var cardRect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var path = DrawHelpers.RoundedRect(cardRect, S(10)))
+            using (var fill = new SolidBrush(Color.FromArgb(27, 32, 44)))
+            using (var border = new Pen(Color.FromArgb(48, 57, 76), 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+
+            // Left rounded brand accent pill
+            var accentRect = new Rectangle(S(6), S(10), S(5), Height - S(20));
+            using (var ap = DrawHelpers.RoundedRect(accentRect, S(3)))
+            using (var ab = new SolidBrush(_dev.BrandColor))
+                g.FillPath(ab, ap);
+
+            int left = S(22);
+            int right = Width - S(18);
+            int innerW = Math.Max(S(100), right - left);
+
+            // Top row: Brand+Kind pill + Device Name on left, Large % on right
+            Color pctColor = _dev.Charging
+                ? Color.FromArgb(255, 220, 88)
+                : (_dev.Percent >= 0 && _dev.Percent <= 15 ? Color.FromArgb(255, 96, 104) : _dev.BrandColor);
+            string pctText = (_dev.Percent >= 0 ? _dev.Percent + "%" : "--") +
+                             (_dev.Charging ? " ⚡" : (_dev.Online ? "" : " 休眠"));
+            Size pctSize = TextRenderer.MeasureText(g, pctText, _fPct, new Size(S(200), S(36)), TextFormatFlags.NoPadding);
+            var pctRect = new Rectangle(right - pctSize.Width, S(7), pctSize.Width + S(2), S(28));
+            TextRenderer.DrawText(g, pctText, _fPct, pctRect, pctColor,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            string kindStr = _dev.Brand + " · " + (_dev.Kind == DeviceKind.Keyboard ? "键盘" : (_dev.Kind == DeviceKind.Mouse ? "鼠标" : "外设"));
+            Size badgeSz = TextRenderer.MeasureText(g, kindStr, _fBadge, new Size(S(180), S(26)), TextFormatFlags.NoPadding);
+            int badgeW = badgeSz.Width + S(14);
+            int badgeH = S(21);
+            var badgeRect = new Rectangle(left, S(11), badgeW, badgeH);
+            using (var bp = DrawHelpers.RoundedRect(badgeRect, S(6)))
+            using (var bfill = new SolidBrush(Color.FromArgb(36, _dev.BrandColor)))
+            using (var bpen = new Pen(Color.FromArgb(110, _dev.BrandColor), 1f))
+            {
+                g.FillPath(bfill, bp);
+                g.DrawPath(bpen, bp);
+            }
+            TextRenderer.DrawText(g, kindStr, _fBadge, badgeRect, _dev.BrandColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            int nameX = badgeRect.Right + S(10);
+            int nameW = Math.Max(S(60), pctRect.Left - nameX - S(10));
+            var nameRect = new Rectangle(nameX, S(8), nameW, S(26));
+            TextRenderer.DrawText(g, _dev.Name, _fName, nameRect, Color.FromArgb(244, 248, 255),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+            // Middle row: Smooth rounded pill battery bar
+            var barRect = new Rectangle(left, S(41), innerW, S(7));
+            using (var trackPath = DrawHelpers.RoundedRect(barRect, S(4)))
+            using (var trackBr = new SolidBrush(Color.FromArgb(44, 52, 68)))
+                g.FillPath(trackBr, trackPath);
+
+            if (_dev.Percent > 0)
+            {
+                int fw = Math.Max(S(8), (int)Math.Round(barRect.Width * Math.Min(100, _dev.Percent) / 100.0));
+                var fillRect = new Rectangle(barRect.X, barRect.Y, fw, barRect.Height);
+                using (var fillPath = DrawHelpers.RoundedRect(fillRect, S(4)))
+                using (var fillBr = new SolidBrush(pctColor))
+                    g.FillPath(fillBr, fillPath);
+            }
+
+            // Bottom row: Live voltage + peak + reference spec
+            string voltInfo = _dev.VoltageMv > 0
+                ? string.Format("实时电压 {0} mV（历史峰值 {1} mV） · ", _dev.VoltageMv, Math.Max(_dev.VoltageMv, _dev.PeakVoltageMv))
+                : "";
+            string subText = voltInfo + (_dev.FactoryCapacityNote ?? "");
+            var subRect = new Rectangle(left, S(52), innerW, S(20));
+            TextRenderer.DrawText(g, subText, _fSub, subRect, Color.FromArgb(152, 166, 188),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        }
+    }
+
+    // ---------------- MAIN DASHBOARD WINDOW ----------------
+    internal sealed class DashboardForm : Form
+    {
+        private readonly PeriGuardContext _ctx;
+        private readonly float _dpi;
+        private readonly FlowLayoutPanel _cardsPanel;
+        private readonly ModernComboBox _cbDragTarget;
+        private readonly ModernComboBox _cbDebounceTarget;
+        private readonly CheckBox _chkIndividualIcons;
+        private readonly CheckBox _chkAutoStart;
+        private bool _updatingControls;
+
+        // Shared pixel-exact DPI fonts (mathematically guaranteed 1:1 with S() at 100%~300% DPI!)
+        private readonly Font _fBase;
+        private readonly Font _fTitle;
+        private readonly Font _fSub;
+        private readonly Font _fSection;
+        private readonly Font _fBtn;
+        private readonly Font _fCardName;
+        private readonly Font _fCardBadge;
+        private readonly Font _fCardPct;
+        private readonly Font _fCardSub;
+
+        private int S(int px) { return (int)Math.Round(px * _dpi); }
+        private Font F(float logicalPx, FontStyle style = FontStyle.Regular, string family = "Microsoft YaHei UI")
+        {
+            return new Font(family, logicalPx * _dpi, style, GraphicsUnit.Pixel);
+        }
+
+        public DashboardForm(PeriGuardContext ctx)
+        {
+            _ctx = ctx;
+            AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
+
+            IntPtr hEarly = Handle;
+            _dpi = Native.DetectDpiScale(hEarly);
+
+            _fBase      = F(13.0f);
+            _fTitle     = F(19.0f, FontStyle.Bold);
+            _fSub       = F(11.5f);
+            _fSection   = F(14.0f, FontStyle.Bold);
+            _fBtn       = F(12.5f);
+            _fCardName  = F(14.5f, FontStyle.Bold);
+            _fCardBadge = F(11.5f, FontStyle.Bold);
+            _fCardPct   = F(20.0f, FontStyle.Bold, "Segoe UI");
+            _fCardSub   = F(11.5f);
+
+            Text = "PeriGuard — 无线外设电量 & 鼠标增强控制面板";
+            FormBorderStyle = FormBorderStyle.Sizable;
+            ControlBox = true;
+            MinimizeBox = true;
+            MaximizeBox = true;
+            ShowInTaskbar = true;
+            StartPosition = FormStartPosition.CenterScreen;
+
+            var wa = Screen.FromHandle(hEarly).WorkingArea;
+            int chromeH = Math.Max(S(34), Height - ClientSize.Height);
+            int targetClientW = Math.Min(S(680), wa.Width - S(40));
+            int targetClientH = Math.Min(S(582), wa.Height - chromeH - S(18));
+            ClientSize = new Size(targetClientW, targetClientH);
+            MinimumSize = new Size(Math.Min(S(560), wa.Width - S(40)), Math.Min(S(490), wa.Height - S(20)));
+
+            BackColor = Color.FromArgb(18, 21, 28);
+            ForeColor = Color.FromArgb(238, 243, 250);
+            Font = _fBase;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            // 1) Header bar (Dock = Top)
+            var header = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = S(58),
+                BackColor = Color.FromArgb(24, 28, 38),
+                Padding = new Padding(S(20), S(8), S(20), S(8))
+            };
+            header.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Color.FromArgb(42, 50, 66), 1f))
+                    e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+            };
+
+            var headerGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 2,
+                BackColor = Color.Transparent
+            };
+            headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            headerGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 58f));
+            headerGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 42f));
+
+            var title = new Label
+            {
+                Text = "PeriGuard 外设管家",
+                Font = _fTitle,
+                ForeColor = Color.White,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.BottomLeft,
+                AutoEllipsis = true
+            };
+            var sub = new Label
+            {
+                Text = "原生 USB HID 实时监测 · 零雷云 / 零 G HUB / 零奥创",
+                Font = _fSub,
+                ForeColor = Color.FromArgb(146, 160, 182),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.TopLeft,
+                AutoEllipsis = true
+            };
+            var btnRefresh = new ModernButton(
+                "↻ 立即刷新", S(106), S(32),
+                Color.FromArgb(40, 52, 74), Color.FromArgb(56, 74, 106), Color.FromArgb(76, 94, 128), S(7), _fBtn);
+            btnRefresh.Anchor = AnchorStyles.Right;
+            btnRefresh.Click += (s, e) => { if (_ctx != null) _ctx.TriggerPollAsync(); };
+
+            headerGrid.Controls.Add(title, 0, 0);
+            headerGrid.Controls.Add(sub, 0, 1);
+            headerGrid.Controls.Add(btnRefresh, 1, 0);
+            headerGrid.SetRowSpan(btnRefresh, 2);
+            header.Controls.Add(headerGrid);
+
+            // 2) Bottom Settings & Actions section (Dock = Bottom)
+            var bottomWrap = new Panel
+            {
+                Dock = DockStyle.Bottom,
+                Height = S(246),
+                BackColor = Color.FromArgb(18, 21, 28),
+                Padding = new Padding(S(18), S(4), S(18), S(10))
+            };
+
+            var settingsCard = new RoundedCard
+            {
+                Dock = DockStyle.Fill,
+                Radius = S(10),
+                Padding = new Padding(S(16), S(10), S(16), S(10))
+            };
+
+            var tbl = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 6,
+                BackColor = Color.FromArgb(26, 31, 43)
+            };
+            tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 44f));
+            tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56f));
+            tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, S(24)));
+            tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, S(34)));
+            tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, S(34)));
+            tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, S(26)));
+            tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, S(26)));
+            tbl.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            var secTitle = new Label
+            {
+                Text = "鼠标增强与托盘设置",
+                Font = _fSection,
+                ForeColor = Color.FromArgb(98, 240, 125),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            tbl.Controls.Add(secTitle, 0, 0);
+            tbl.SetColumnSpan(secTitle, 2);
+
+            var lblDrag = new Label
+            {
+                Text = "按住滚轮中键 = 左键拖动：",
+                Font = _fBase,
+                ForeColor = Color.FromArgb(228, 234, 244),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            _cbDragTarget = MakeCombo();
+            _cbDragTarget.SelectedIndexChanged += (s, e) =>
+            {
+                if (_updatingControls || _ctx == null) return;
+                _ctx.SetDragTarget(GetComboTarget(_cbDragTarget));
+            };
+            tbl.Controls.Add(lblDrag, 0, 1);
+            tbl.Controls.Add(_cbDragTarget, 1, 1);
+
+            var lblDeb = new Label
+            {
+                Text = "左右键微动防双击连击过滤：",
+                Font = _fBase,
+                ForeColor = Color.FromArgb(228, 234, 244),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            _cbDebounceTarget = MakeCombo();
+            _cbDebounceTarget.SelectedIndexChanged += (s, e) =>
+            {
+                if (_updatingControls || _ctx == null) return;
+                _ctx.SetDebounceTarget(GetComboTarget(_cbDebounceTarget));
+            };
+            tbl.Controls.Add(lblDeb, 0, 2);
+            tbl.Controls.Add(_cbDebounceTarget, 1, 2);
+
+            _chkIndividualIcons = new CheckBox
+            {
+                Text = "托盘独立大数字彩色图标（每台无线外设单独一格，类似 HDSentinel）",
+                Font = _fBase,
+                ForeColor = Color.FromArgb(222, 230, 242),
+                Dock = DockStyle.Fill,
+                AutoEllipsis = true
+            };
+            _chkIndividualIcons.CheckedChanged += (s, e) =>
+            {
+                if (_updatingControls || _ctx == null) return;
+                _ctx.SetIndividualTrayIcons(_chkIndividualIcons.Checked);
+            };
+            tbl.Controls.Add(_chkIndividualIcons, 0, 3);
+            tbl.SetColumnSpan(_chkIndividualIcons, 2);
+
+            _chkAutoStart = new CheckBox
+            {
+                Text = "开机自动启动 PeriGuard（静默驻留托盘，不弹窗打扰）",
+                Font = _fBase,
+                ForeColor = Color.FromArgb(222, 230, 242),
+                Dock = DockStyle.Fill,
+                AutoEllipsis = true
+            };
+            _chkAutoStart.CheckedChanged += (s, e) =>
+            {
+                if (_updatingControls || _ctx == null) return;
+                _ctx.SetAutoStart(_chkAutoStart.Checked);
+            };
+            tbl.Controls.Add(_chkAutoStart, 0, 4);
+            tbl.SetColumnSpan(_chkAutoStart, 2);
+
+            var btnRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 4,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Padding = new Padding(0, S(6), 0, 0)
+            };
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            var btnPin = new ModernButton(
+                "固定托盘图标 (^)", S(146), S(32),
+                Color.FromArgb(40, 52, 74), Color.FromArgb(56, 74, 106), Color.FromArgb(72, 88, 120), S(7), _fBtn);
+            btnPin.Anchor = AnchorStyles.Left;
+            btnPin.Click += (s, e) => { try { Process.Start(new ProcessStartInfo("ms-settings:taskbar") { UseShellExecute = true }); } catch { } };
+
+            var btnHide = new ModernButton(
+                "收纳到托盘", S(112), S(32),
+                Color.FromArgb(46, 54, 72), Color.FromArgb(62, 74, 98), Color.FromArgb(78, 90, 114), S(7), _fBtn);
+            btnHide.Anchor = AnchorStyles.Right;
+            btnHide.Margin = new Padding(0, 0, S(10), 0);
+            btnHide.Click += (s, e) => Hide();
+
+            var btnExit = new ModernButton(
+                "彻底退出", S(94), S(32),
+                Color.FromArgb(156, 46, 56), Color.FromArgb(186, 58, 70), Color.FromArgb(204, 82, 92), S(7), _fBtn);
+            btnExit.Anchor = AnchorStyles.Right;
+            btnExit.Click += (s, e) => { if (_ctx != null) _ctx.ExitCleanly(); else Close(); };
+
+            btnRow.Controls.Add(btnPin, 0, 0);
+            btnRow.Controls.Add(btnHide, 2, 0);
+            btnRow.Controls.Add(btnExit, 3, 0);
+            tbl.Controls.Add(btnRow, 0, 5);
+            tbl.SetColumnSpan(btnRow, 2);
+
+            settingsCard.Controls.Add(tbl);
+
+            var lblFooter = new Label
+            {
+                Text = "提示：短按滚轮保留中键点击 · 按住 >180ms 或拖动切换左键拖动 · 右上角 × 收纳到托盘，点红色按钮彻底退出",
+                Dock = DockStyle.Bottom,
+                Height = S(22),
+                Font = _fSub,
+                ForeColor = Color.FromArgb(132, 146, 168),
+                TextAlign = ContentAlignment.BottomLeft,
+                AutoEllipsis = true
+            };
+
+            bottomWrap.Controls.Add(settingsCard);
+            bottomWrap.Controls.Add(lblFooter);
+
+            // 3) Device Battery Cards Area (Dock = Fill)
+            var cardsWrap = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(18, 21, 28),
+                Padding = new Padding(S(18), S(10), S(18), S(4))
+            };
+            _cardsPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoScroll = true,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                BackColor = Color.FromArgb(18, 21, 28)
+            };
+            _cardsPanel.HorizontalScroll.Enabled = false;
+            _cardsPanel.HorizontalScroll.Visible = false;
+            _cardsPanel.HorizontalScroll.Maximum = 0;
+            _cardsPanel.HandleCreated += (s, e) => Native.ApplyDarkTheme(_cardsPanel.Handle, "DarkMode_Explorer");
+            _cardsPanel.Resize += (s, e) => ResizeCardsToFit();
+            cardsWrap.Controls.Add(_cardsPanel);
+
+            Controls.Add(cardsWrap);
+            Controls.Add(bottomWrap);
+            Controls.Add(header);
+
+            Native.EnableDarkTitleBar(hEarly);
+
+            FormClosing += (s, e) =>
+            {
+                if (_ctx != null && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    Hide();
+                }
+            };
+        }
+
+        private ModernComboBox MakeCombo()
+        {
+            var cb = new ModernComboBox(_fBase, S(24))
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, S(2), 0, S(2))
+            };
+            cb.Items.Add("仅 Logitech 罗技鼠标 (VID_046D)");
+            cb.Items.Add("仅 Razer 雷蛇鼠标 (VID_1532)");
+            cb.Items.Add("仅 ASUS ROG 鼠标 (VID_0B05)");
+            cb.Items.Add("全部鼠标生效");
+            cb.Items.Add("关闭此功能");
+            return cb;
+        }
+
+        private static string GetComboTarget(ComboBox cb)
+        {
+            switch (cb.SelectedIndex)
+            {
+                case 0: return "VID_046D";
+                case 1: return "VID_1532";
+                case 2: return "VID_0B05";
+                case 3: return "ALL";
+                default: return "OFF";
+            }
+        }
+
+        private static void SelectComboTarget(ComboBox cb, string target)
+        {
+            if (target == "VID_046D") cb.SelectedIndex = 0;
+            else if (target == "VID_1532") cb.SelectedIndex = 1;
+            else if (target == "VID_0B05") cb.SelectedIndex = 2;
+            else if (target == "ALL") cb.SelectedIndex = 3;
+            else cb.SelectedIndex = 4;
+        }
+
+        private int CardWidth(int itemCount)
+        {
+            int neededH = itemCount * S(86);
+            bool needScroll = neededH > _cardsPanel.ClientSize.Height;
+            int scrollW = (needScroll || _cardsPanel.VerticalScroll.Visible) ? SystemInformation.VerticalScrollBarWidth + S(4) : 0;
+            return Math.Max(S(360), _cardsPanel.ClientSize.Width - scrollW - S(2));
+        }
+
+        private void ResizeCardsToFit()
+        {
+            int count = _cardsPanel.Controls.Count;
+            int w = CardWidth(count);
+            foreach (Control c in _cardsPanel.Controls)
+            {
+                if (c is DeviceCardControl) c.Width = w;
+            }
+        }
+
+        public void RefreshView(List<PeripheralDevice> devices)
+        {
+            _updatingControls = true;
+            SelectComboTarget(_cbDragTarget, _ctx != null ? _ctx.DragTarget : "VID_046D");
+            SelectComboTarget(_cbDebounceTarget, _ctx != null ? _ctx.DebounceTarget : "VID_046D");
+            _chkIndividualIcons.Checked = _ctx == null || _ctx.IndividualTrayIcons;
+            _chkAutoStart.Checked = _ctx == null || _ctx.IsAutoStartEnabled();
+            _updatingControls = false;
+
+            _cardsPanel.SuspendLayout();
+            foreach (Control old in _cardsPanel.Controls) old.Dispose();
+            _cardsPanel.Controls.Clear();
+
+            if (devices.Count == 0)
+            {
+                _cardsPanel.Controls.Add(new Label
+                {
+                    Text = "暂未检测到无线鼠标/键盘，请晃动唤醒设备后点击右上角“立即刷新”。",
+                    Font = _fBase,
+                    ForeColor = Color.FromArgb(160, 174, 194),
+                    AutoSize = true,
+                    Padding = new Padding(S(6), S(20), S(6), S(8))
+                });
+            }
+            else
+            {
+                int cw = CardWidth(devices.Count);
+                foreach (var d in devices)
+                {
+                    _cardsPanel.Controls.Add(new DeviceCardControl(d, _dpi, cw, _fCardName, _fCardBadge, _fCardPct, _fCardSub));
+                }
+            }
+
+            _cardsPanel.ResumeLayout(true);
+            ResizeCardsToFit();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _fBase.Dispose(); _fTitle.Dispose(); _fSub.Dispose();
+                _fSection.Dispose(); _fBtn.Dispose();
+                _fCardName.Dispose(); _fCardBadge.Dispose();
+                _fCardPct.Dispose(); _fCardSub.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class PeriGuardContext : ApplicationContext
+    {
+        private const string RegKeyPath = @"Software\PeriGuard";
+        private const string PeaksKeyPath = @"Software\PeriGuard\Peaks";
+        private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string AppName = "PeriGuard";
+
+        public static readonly uint WM_SHOW_PERIGUARD = Native.RegisterWindowMessage("PeriGuard_ShowDashboard_Msg");
+
+        private readonly Control _uiInvoker;
+        private readonly DashboardForm _dashboard;
+        private readonly MouseHookEngine _hookEngine;
+        private readonly Dictionary<string, PeripheralDevice> _devices = new Dictionary<string, PeripheralDevice>();
+        private readonly Dictionary<string, NotifyIcon> _perDeviceIcons = new Dictionary<string, NotifyIcon>();
+        private NotifyIcon _mainTray;
+        private readonly ContextMenuStrip _trayMenu;
+        private readonly System.Windows.Forms.Timer _pollTimer;
+        private readonly Thread _wakeListenerThread;
+        private readonly EventWaitHandle _wakeEvent;
+        private volatile bool _exiting;
+        private int _pollingFlag;
+
+        public string DragTarget { get; private set; }
+        public string DebounceTarget { get; private set; }
+        public bool IndividualTrayIcons { get; private set; }
+
+        public PeriGuardContext(bool startMinimized, EventWaitHandle wakeEvent)
+        {
+            _wakeEvent = wakeEvent;
+            DragTarget = "VID_046D";
+            DebounceTarget = "VID_046D";
+            IndividualTrayIcons = true;
+            LoadSettings();
+
+            _uiInvoker = new Control();
+            IntPtr h = _uiInvoker.Handle;
+            _trayMenu = BuildTrayMenu();
+            _dashboard = new DashboardForm(this);
+
+            float dpi = Native.DetectDpiScale(_dashboard.Handle);
+            _hookEngine = new MouseHookEngine(dpi);
+            _hookEngine.SetTargets(DragTarget, DebounceTarget);
+            _hookEngine.Start();
+
+            _wakeListenerThread = new Thread(() =>
+            {
+                while (!_exiting)
+                {
+                    if (_wakeEvent.WaitOne(400) && !_exiting)
+                    {
+                        try
+                        {
+                            if (_uiInvoker != null && _uiInvoker.IsHandleCreated && !_uiInvoker.IsDisposed)
+                                _uiInvoker.BeginInvoke((Action)ShowDashboard);
+                        }
+                        catch { }
+                    }
+                }
+            }) { IsBackground = true };
+            _wakeListenerThread.Start();
+
+            EnsureMainTrayIcon();
+
+            _pollTimer = new System.Windows.Forms.Timer { Interval = 30000 };
+            _pollTimer.Tick += (s, e) => TriggerPollAsync();
+            _pollTimer.Start();
+            TriggerPollAsync();
+
+            if (!startMinimized)
+            {
+                ShowDashboard();
+            }
+        }
+
+        private ContextMenuStrip BuildTrayMenu()
+        {
+            var m = new ContextMenuStrip();
+            m.Items.Add(new ToolStripMenuItem("打开 PeriGuard 控制面板", null, (s, e) => ShowDashboard()) { Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold) });
+            m.Items.Add(new ToolStripMenuItem("立即刷新全部外设电量", null, (s, e) => TriggerPollAsync()));
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(new ToolStripMenuItem("固定托盘图标（打开任务栏设置）", null, (s, e) =>
+            {
+                try { Process.Start(new ProcessStartInfo("ms-settings:taskbar") { UseShellExecute = true }); } catch { }
+            }));
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(new ToolStripMenuItem("彻底退出 PeriGuard", null, (s, e) => ExitCleanly()));
+            return m;
+        }
+
+        private void EnsureMainTrayIcon()
+        {
+            if (_mainTray != null) return;
+            _mainTray = new NotifyIcon { Visible = true, Text = "PeriGuard 正在读取外设电量...", ContextMenuStrip = _trayMenu };
+            _mainTray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowDashboard(); };
+            SetTrayIconBitmap(_mainTray, RenderBadgeTile("--", Color.FromArgb(98, 240, 125), false, false));
+        }
+
+        public void ShowDashboard()
+        {
+            _dashboard.RefreshView(GetOrderedDevices());
+            if (!_dashboard.Visible) _dashboard.Show();
+            if (_dashboard.WindowState == FormWindowState.Minimized) _dashboard.WindowState = FormWindowState.Normal;
+            _dashboard.BringToFront();
+            _dashboard.Activate();
+        }
+
+        public void SetDragTarget(string target)
+        {
+            DragTarget = target;
+            _hookEngine.SetTargets(DragTarget, DebounceTarget);
+            SaveSettings();
+        }
+
+        public void SetDebounceTarget(string target)
+        {
+            DebounceTarget = target;
+            _hookEngine.SetTargets(DragTarget, DebounceTarget);
+            SaveSettings();
+        }
+
+        public void SetIndividualTrayIcons(bool val)
+        {
+            IndividualTrayIcons = val;
+            SaveSettings();
+            UpdateUi();
+        }
+
+        private void LoadSettings()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(RegKeyPath))
+                {
+                    if (k != null)
+                    {
+                        DragTarget = Convert.ToString(k.GetValue("DragTarget", "VID_046D"));
+                        DebounceTarget = Convert.ToString(k.GetValue("DebounceTarget", "VID_046D"));
+                        IndividualTrayIcons = Convert.ToInt32(k.GetValue("IndividualTrayIcons", 1)) != 0;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void SaveSettings()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(RegKeyPath))
+                {
+                    if (k != null)
+                    {
+                        k.SetValue("DragTarget", DragTarget ?? "VID_046D");
+                        k.SetValue("DebounceTarget", DebounceTarget ?? "VID_046D");
+                        k.SetValue("IndividualTrayIcons", IndividualTrayIcons ? 1 : 0, RegistryValueKind.DWord);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void LoadAndSavePeaks(Dictionary<string, PeripheralDevice> map)
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(PeaksKeyPath))
+                {
+                    if (k == null) return;
+                    foreach (var d in map.Values)
+                    {
+                        if (d.VoltageMv <= 0) continue;
+                        int saved = Convert.ToInt32(k.GetValue(d.Key, 0));
+                        int best = Math.Max(saved, Math.Max(d.VoltageMv, d.PeakVoltageMv));
+                        d.PeakVoltageMv = best;
+                        if (best > saved) k.SetValue(d.Key, best, RegistryValueKind.DWord);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(RunKeyPath))
+                    return k != null && k.GetValue(AppName) != null;
+            }
+            catch { return false; }
+        }
+
+        public void SetAutoStart(bool enable)
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                {
+                    if (k == null) return;
+                    if (enable) k.SetValue(AppName, "\"" + Application.ExecutablePath + "\" --minimized");
+                    else k.DeleteValue(AppName, false);
+                }
+            }
+            catch { }
         }
 
         public void TriggerPollAsync()
@@ -1624,10 +2171,19 @@ namespace PeriGuard
             {
                 try
                 {
+                    // Lock-free snapshot -> HID I/O NEVER blocks UI thread!
+                    var work = new Dictionary<string, PeripheralDevice>();
                     lock (_devices)
                     {
-                        PeripheralScanner.PollAll(_devices);
-                        LoadAndSavePeaks();
+                        foreach (var kv in _devices) work[kv.Key] = kv.Value.Clone();
+                    }
+
+                    PeripheralScanner.PollAll(work);
+                    LoadAndSavePeaks(work);
+
+                    lock (_devices)
+                    {
+                        foreach (var kv in work) _devices[kv.Key] = kv.Value;
                     }
                 }
                 catch { }
@@ -1636,7 +2192,7 @@ namespace PeriGuard
                     Interlocked.Exchange(ref _pollingFlag, 0);
                     try
                     {
-                        if (_uiInvoker != null && _uiInvoker.IsHandleCreated && !_uiInvoker.IsDisposed)
+                        if (!_exiting && _uiInvoker != null && _uiInvoker.IsHandleCreated && !_uiInvoker.IsDisposed)
                             _uiInvoker.BeginInvoke((Action)UpdateUi);
                     }
                     catch { }
@@ -1648,24 +2204,27 @@ namespace PeriGuard
         {
             lock (_devices)
             {
-                return _devices.Values.OrderBy(d => d.Brand).ThenBy(d => d.Kind).ThenBy(d => d.Key).ToList();
+                return _devices.Values.OrderBy(d => d.Brand).ThenBy(d => d.Kind).ThenBy(d => d.Key).Select(d => d.Clone()).ToList();
             }
         }
 
         private void UpdateUi()
         {
+            if (_exiting) return;
             var list = GetOrderedDevices();
 
-            // Low battery balloon alerts (<= 15%)
             foreach (var d in list)
             {
                 if (d.Online && !d.Charging && d.Percent >= 0 && d.Percent <= 15 && !d.LowBatteryNotified)
                 {
-                    d.LowBatteryNotified = true;
+                    lock (_devices) { if (_devices.ContainsKey(d.Key)) _devices[d.Key].LowBatteryNotified = true; }
                     var anchor = _perDeviceIcons.ContainsKey(d.Key) ? _perDeviceIcons[d.Key] : _mainTray;
                     if (anchor != null) anchor.ShowBalloonTip(5000, d.Name + " 电量低", "剩余电量 " + d.Percent + "%，请及时充电。", ToolTipIcon.Warning);
                 }
-                else if (d.Percent > 25 || d.Charging) d.LowBatteryNotified = false;
+                else if (d.Percent > 25 || d.Charging)
+                {
+                    lock (_devices) { if (_devices.ContainsKey(d.Key)) _devices[d.Key].LowBatteryNotified = false; }
+                }
             }
 
             if (IndividualTrayIcons && list.Count > 0)
@@ -1729,34 +2288,32 @@ namespace PeriGuard
             }
         }
 
-        // Crisp Hard-Disk-Sentinel-style high-contrast solid tile with bold digits
         private static Bitmap RenderBadgeTile(string txt, Color brandColor, bool charging, bool low, bool sleeping = false)
         {
-            var bmp = new Bitmap(32, 32);
+            var bmp = new Bitmap(64, 64);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
                 Color bg = brandColor;
-                if (low) bg = Color.FromArgb(255, 82, 82);
+                if (low) bg = Color.FromArgb(255, 78, 86);
                 else if (charging) bg = Color.FromArgb(255, 224, 102);
                 else if (sleeping) bg = Color.FromArgb(145, 152, 165);
 
                 g.Clear(bg);
-                // Top 4px brand strip if charging/low/sleeping so you still know which device it is!
                 if (charging || low || sleeping)
                 {
                     using (var strip = new SolidBrush(brandColor))
-                        g.FillRectangle(strip, 0, 0, 32, 5);
+                        g.FillRectangle(strip, 0, 0, 64, 10);
                 }
 
-                float fontSize = txt.Length >= 3 ? 16.5f : 21f;
+                float fontSize = txt.Length >= 3 ? 32f : 42f;
                 using (var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var fg = new SolidBrush(low ? Color.White : Color.FromArgb(12, 15, 20)))
                 {
                     var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                    g.DrawString(txt, font, fg, new RectangleF(-1, charging || low || sleeping ? 3 : 0, 34, charging || low || sleeping ? 29 : 32), sf);
+                    g.DrawString(txt, font, fg, new RectangleF(-2, charging || low || sleeping ? 6 : 0, 68, charging || low || sleeping ? 58 : 64), sf);
                 }
             }
             return bmp;
@@ -1764,20 +2321,20 @@ namespace PeriGuard
 
         private static Bitmap RenderCompactMultiIcon(List<PeripheralDevice> list)
         {
-            var bmp = new Bitmap(32, 32);
+            var bmp = new Bitmap(64, 64);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.FromArgb(22, 26, 34));
                 int n = Math.Min(3, Math.Max(1, list.Count));
-                int rowH = 32 / n;
+                int rowH = 64 / n;
                 for (int i = 0; i < Math.Min(3, list.Count); i++)
                 {
                     var d = list[i];
                     int y = i * rowH;
                     using (var b = new SolidBrush(d.BrandColor))
                     {
-                        int w = d.Percent >= 0 ? Math.Max(3, (int)Math.Round(28.0 * d.Percent / 100.0)) : 4;
-                        g.FillRectangle(b, 2, y + 2, w, Math.Max(4, rowH - 4));
+                        int w = d.Percent >= 0 ? Math.Max(6, (int)Math.Round(56.0 * d.Percent / 100.0)) : 8;
+                        g.FillRectangle(b, 4, y + 4, w, Math.Max(8, rowH - 8));
                     }
                 }
             }
@@ -1788,10 +2345,8 @@ namespace PeriGuard
         {
             _exiting = true;
             try { _wakeEvent.Set(); } catch { }
-            ReleaseAnyDrag();
             _pollTimer.Stop();
-            if (_hookId != IntPtr.Zero) { Native.UnhookWindowsHookEx(_hookId); _hookId = IntPtr.Zero; }
-            _rawWin.DestroyHandle();
+            _hookEngine.Dispose();
             _uiInvoker.Dispose();
             foreach (var ni in _perDeviceIcons.Values) { ni.Visible = false; ni.Dispose(); }
             _perDeviceIcons.Clear();
@@ -1808,6 +2363,8 @@ namespace PeriGuard
         [STAThread]
         private static void Main(string[] args)
         {
+            try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+
             if (args != null && args.Length > 0 && args[0] == "--once")
             {
                 var map = new Dictionary<string, PeripheralDevice>();
@@ -1822,6 +2379,76 @@ namespace PeriGuard
                 return;
             }
 
+            if (args != null && args.Length >= 2 && args[0] == "--render-preview")
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                var map = new Dictionary<string, PeripheralDevice>();
+                PeripheralScanner.PollAll(map);
+                var list = map.Values.OrderBy(d => d.Brand).ThenBy(d => d.Kind).ThenBy(d => d.Key).ToList();
+                if (list.Count < 3 && !list.Any(x => x.Brand == "ASUS ROG"))
+                {
+                    list.Insert(0, new PeripheralDevice
+                    {
+                        Key = "preview:asus",
+                        Brand = "ASUS ROG",
+                        Name = "ASUS ROG 无线键盘 (Omni Receiver)",
+                        ShortTag = "ROG",
+                        Kind = DeviceKind.Keyboard,
+                        BrandColor = Color.FromArgb(255, 130, 96),
+                        Percent = 44,
+                        VoltageMv = 3802,
+                        PeakVoltageMv = 3804,
+                        Online = true,
+                        FactoryCapacityNote = "参考规格 2000-4000 mAh LiPo · 实时精准电量与电压"
+                    });
+                }
+                if (list.Count < 3 && !list.Any(x => x.Brand == "Logitech"))
+                {
+                    list.Add(new PeripheralDevice
+                    {
+                        Key = "preview:logi",
+                        Brand = "Logitech",
+                        Name = "G502 LIGHTSPEED Wireless Gaming Mouse",
+                        ShortTag = "罗技",
+                        Kind = DeviceKind.Mouse,
+                        BrandColor = Color.FromArgb(96, 206, 255),
+                        Percent = 85,
+                        VoltageMv = 4027,
+                        PeakVoltageMv = 4035,
+                        Online = true,
+                        FactoryCapacityNote = "标称 240 mAh 3.7V LiPo · 满电参考 ~4180 mV"
+                    });
+                }
+                using (var form = new DashboardForm(null))
+                {
+                    form.Show();
+                    form.RefreshView(list);
+                    Application.DoEvents();
+                    using (var bmp = new Bitmap(form.Width, form.Height))
+                    {
+                        form.DrawToBitmap(bmp, new Rectangle(0, 0, form.Width, form.Height));
+                        bmp.Save(args[1], ImageFormat.Png);
+                    }
+                    // Also verify Maximize + Restore + Minimize state transitions!
+                    form.WindowState = FormWindowState.Maximized;
+                    Application.DoEvents();
+                    bool maxOk = form.WindowState == FormWindowState.Maximized;
+                    form.WindowState = FormWindowState.Normal;
+                    Application.DoEvents();
+                    bool normOk = form.WindowState == FormWindowState.Normal;
+                    form.WindowState = FormWindowState.Minimized;
+                    Application.DoEvents();
+                    bool minOk = form.WindowState == FormWindowState.Minimized;
+                    string info = string.Format("DPI={0:F2} Form={1}x{2} Client={3}x{4} MaxBox={5} MinBox={6} Transitions(Max={7},Norm={8},Min={9}) Devices={10}",
+                        Native.DetectDpiScale(form.Handle), form.Width, form.Height, form.ClientSize.Width, form.ClientSize.Height,
+                        form.MaximizeBox, form.MinimizeBox, maxOk, normOk, minOk, list.Count);
+                    File.WriteAllText(args[1] + ".txt", info, Encoding.UTF8);
+                    form.Close();
+                }
+                return;
+            }
+
             try
             {
                 bool createdNew;
@@ -1829,13 +2456,11 @@ namespace PeriGuard
                 var wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\PeriGuard_WakeEvent");
                 if (!createdNew)
                 {
-                    // Reliably wake existing running instance's Dashboard window
                     wakeEvent.Set();
                     Native.PostMessage(Native.HWND_BROADCAST, PeriGuardContext.WM_SHOW_PERIGUARD, IntPtr.Zero, IntPtr.Zero);
                     return;
                 }
 
-                try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
 
