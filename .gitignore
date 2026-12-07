@@ -1,0 +1,7 @@
+PeriGuard.exe
+selftest.txt
+*.pdb
+*.log
+bin/
+obj/
+.vs/

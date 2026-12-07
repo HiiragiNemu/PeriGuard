@@ -1,0 +1,27 @@
+name: Build PeriGuard
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build PeriGuard.exe via built-in .NET csc.exe
+        shell: pwsh
+        run: |
+          .\Build.ps1
+          Test-Path .\PeriGuard.exe
+
+      - name: Upload PeriGuard.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PeriGuard-win-x64
+          path: PeriGuard.exe
