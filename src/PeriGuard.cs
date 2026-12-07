@@ -1274,8 +1274,13 @@ namespace PeriGuard
             }
         }
 
-        public PeriGuardContext(bool startMinimized)
+        private readonly Thread _wakeListenerThread;
+        private readonly EventWaitHandle _wakeEvent;
+        private volatile bool _exiting;
+
+        public PeriGuardContext(bool startMinimized, EventWaitHandle wakeEvent)
         {
+            _wakeEvent = wakeEvent;
             DragTarget = "VID_046D";
             DebounceTarget = "VID_046D";
             IndividualTrayIcons = true;
@@ -1286,6 +1291,23 @@ namespace PeriGuard
             _rawWin = new RawInputWindow(this);
             _trayMenu = BuildTrayMenu();
             _dashboard = new DashboardForm(this);
+
+            _wakeListenerThread = new Thread(() =>
+            {
+                while (!_exiting)
+                {
+                    if (_wakeEvent.WaitOne(500) && !_exiting)
+                    {
+                        try
+                        {
+                            if (_uiInvoker != null && _uiInvoker.IsHandleCreated && !_uiInvoker.IsDisposed)
+                                _uiInvoker.BeginInvoke((Action)ShowDashboard);
+                        }
+                        catch { }
+                    }
+                }
+            }) { IsBackground = true };
+            _wakeListenerThread.Start();
 
             _midHoldTimer = new System.Windows.Forms.Timer { Interval = MidHoldDelayMs };
             _midHoldTimer.Tick += (s, e) =>
@@ -1764,6 +1786,8 @@ namespace PeriGuard
 
         public void ExitCleanly()
         {
+            _exiting = true;
+            try { _wakeEvent.Set(); } catch { }
             ReleaseAnyDrag();
             _pollTimer.Stop();
             if (_hookId != IntPtr.Zero) { Native.UnhookWindowsHookEx(_hookId); _hookId = IntPtr.Zero; }
@@ -1798,21 +1822,36 @@ namespace PeriGuard
                 return;
             }
 
-            bool createdNew;
-            _singleInstance = new Mutex(true, "Local\\PeriGuard_SingleInstance_Mutex", out createdNew);
-            if (!createdNew)
+            try
             {
-                // Wake existing running instance's Dashboard window!
-                Native.PostMessage(Native.HWND_BROADCAST, PeriGuardContext.WM_SHOW_PERIGUARD, IntPtr.Zero, IntPtr.Zero);
-                return;
+                bool createdNew;
+                _singleInstance = new Mutex(true, "Local\\PeriGuard_SingleInstance_Mutex", out createdNew);
+                var wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\PeriGuard_WakeEvent");
+                if (!createdNew)
+                {
+                    // Reliably wake existing running instance's Dashboard window
+                    wakeEvent.Set();
+                    Native.PostMessage(Native.HWND_BROADCAST, PeriGuardContext.WM_SHOW_PERIGUARD, IntPtr.Zero, IntPtr.Zero);
+                    return;
+                }
+
+                try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+
+                bool startMin = args != null && args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
+                Application.Run(new PeriGuardContext(startMin, wakeEvent));
             }
-
-            try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-
-            bool startMin = args != null && args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
-            Application.Run(new PeriGuardContext(startMin));
+            catch (Exception ex)
+            {
+                try
+                {
+                    File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PeriGuard.error.log"),
+                        DateTime.Now.ToString("s") + "\r\n" + ex.ToString());
+                }
+                catch { }
+                MessageBox.Show("PeriGuard 启动失败：\n" + ex.Message, "PeriGuard Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
     }
 }
