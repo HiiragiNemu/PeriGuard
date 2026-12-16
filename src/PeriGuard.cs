@@ -28,7 +28,10 @@ namespace PeriGuard
         public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MBUTTONDOWN = 0x0207;
         public const int WM_MBUTTONUP = 0x0208;
+        public const int WM_DPICHANGED = 0x02E0;
         public const int WM_APP_STOP_HOOK = 0x8001;
+        public const uint MONITOR_DEFAULTTOPRIMARY = 1;
+        public const uint MONITOR_DEFAULTTONEAREST = 2;
 
         public const uint LLMHF_INJECTED = 0x00000001;
         public const uint LLMHF_LOWER_IL_INJECTED = 0x00000002;
@@ -194,6 +197,15 @@ namespace PeriGuard
         [DllImport("user32.dll")]
         public static extern uint GetDpiForSystem();
 
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("shcore.dll")]
+        public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern uint RegisterWindowMessage(string lpString);
 
@@ -337,6 +349,25 @@ namespace PeriGuard
 
         public static float DetectDpiScale(IntPtr hwnd)
         {
+            // Prefer live physical monitor DPI (immune to hidden/boot-time unmapped window 96-DPI bug!)
+            try
+            {
+                IntPtr hMon = IntPtr.Zero;
+                if (hwnd != IntPtr.Zero)
+                    hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if (hMon == IntPtr.Zero)
+                {
+                    Point cp = Cursor.Position;
+                    hMon = MonitorFromPoint(new POINT { x = cp.X, y = cp.Y }, MONITOR_DEFAULTTOPRIMARY);
+                }
+                if (hMon != IntPtr.Zero)
+                {
+                    uint dx, dy;
+                    if (GetDpiForMonitor(hMon, 0, out dx, out dy) == 0 && dx >= 96 && dx <= 480)
+                        return dx / 96.0f;
+                }
+            }
+            catch { }
             try
             {
                 uint d = hwnd != IntPtr.Zero ? GetDpiForWindow(hwnd) : GetDpiForSystem();
@@ -1072,7 +1103,7 @@ namespace PeriGuard
         public void Start()
         {
             if (_thread != null) return;
-            _thread = new Thread(ThreadMain) { IsBackground = true, Name = "PeriGuardMouseHook" };
+            _thread = new Thread(ThreadMain) { IsBackground = true, Name = "PeriGuardMouseHook", Priority = ThreadPriority.AboveNormal };
             _thread.SetApartmentState(ApartmentState.STA);
             _thread.Start();
             _ready.Wait(2000);
@@ -1174,11 +1205,18 @@ namespace PeriGuard
         {
             if (nCode >= 0)
             {
+                int msg = wParam.ToInt32();
+                // Zero-allocation fast-path: wheel scrolling and ordinary mouse moves bypass managed marshaling completely
+                bool needMove = (msg == Native.WM_MOUSEMOVE && _midPending && !_midDragging);
+                bool isButton = (msg == Native.WM_MBUTTONDOWN || msg == Native.WM_MBUTTONUP ||
+                                 msg == Native.WM_LBUTTONDOWN || msg == Native.WM_LBUTTONUP ||
+                                 msg == Native.WM_RBUTTONDOWN || msg == Native.WM_RBUTTONUP);
+                if (!isButton && !needMove)
+                    return Native.CallNextHookEx(_hookId, nCode, wParam, lParam);
+
                 var info = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
                 if ((info.flags & (Native.LLMHF_INJECTED | Native.LLMHF_LOWER_IL_INJECTED)) != 0 || info.dwExtraInfo == Native.MAGIC_EXTRA)
                     return Native.CallNextHookEx(_hookId, nCode, wParam, lParam);
-
-                int msg = wParam.ToInt32();
 
                 // 1) Middle-Hold => Left-Drag (short tap stays standard middle click)
                 string dt = _dragTarget;
@@ -1535,6 +1573,8 @@ namespace PeriGuard
     {
         private readonly PeriGuardContext _ctx;
         private readonly float _dpi;
+        private bool _dpiRebuildPending;
+        public float ActiveDpi { get { return _dpi; } }
         private readonly FlowLayoutPanel _cardsPanel;
         private readonly ModernComboBox _cbDragTarget;
         private readonly ModernComboBox _cbDebounceTarget;
@@ -1566,7 +1606,7 @@ namespace PeriGuard
             DoubleBuffered = true;
 
             IntPtr hEarly = Handle;
-            _dpi = Native.DetectDpiScale(hEarly);
+            _dpi = Native.DetectDpiScale(IntPtr.Zero);
 
             _fBase      = F(13.0f);
             _fTitle     = F(19.0f, FontStyle.Bold);
@@ -1586,7 +1626,7 @@ namespace PeriGuard
             ShowInTaskbar = true;
             StartPosition = FormStartPosition.CenterScreen;
 
-            var wa = Screen.FromHandle(hEarly).WorkingArea;
+            var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
             int chromeH = Math.Max(S(34), Height - ClientSize.Height);
             int targetClientW = Math.Min(S(680), wa.Width - S(40));
             int targetClientH = Math.Min(S(582), wa.Height - chromeH - S(18));
@@ -1946,6 +1986,16 @@ namespace PeriGuard
             ResizeCardsToFit();
         }
 
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == Native.WM_DPICHANGED && !_dpiRebuildPending && _ctx != null)
+            {
+                _dpiRebuildPending = true;
+                BeginInvoke((Action)(() => _ctx.RebuildDashboardForDpiChange()));
+            }
+            base.WndProc(ref m);
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -1969,10 +2019,14 @@ namespace PeriGuard
         public static readonly uint WM_SHOW_PERIGUARD = Native.RegisterWindowMessage("PeriGuard_ShowDashboard_Msg");
 
         private readonly Control _uiInvoker;
-        private readonly DashboardForm _dashboard;
+        private DashboardForm _dashboard;
         private readonly MouseHookEngine _hookEngine;
         private readonly Dictionary<string, PeripheralDevice> _devices = new Dictionary<string, PeripheralDevice>();
         private readonly Dictionary<string, NotifyIcon> _perDeviceIcons = new Dictionary<string, NotifyIcon>();
+        private readonly Dictionary<string, string> _lastDeviceIconSig = new Dictionary<string, string>();
+        private readonly Dictionary<string, string> _lastDeviceTip = new Dictionary<string, string>();
+        private string _lastMainIconSig;
+        private string _lastMainTip;
         private NotifyIcon _mainTray;
         private readonly ContextMenuStrip _trayMenu;
         private readonly System.Windows.Forms.Timer _pollTimer;
@@ -1996,9 +2050,9 @@ namespace PeriGuard
             _uiInvoker = new Control();
             IntPtr h = _uiInvoker.Handle;
             _trayMenu = BuildTrayMenu();
-            _dashboard = new DashboardForm(this);
+            // DashboardForm is lazily created on ShowDashboard() so it ALWAYS binds to live monitor DPI!
 
-            float dpi = Native.DetectDpiScale(_dashboard.Handle);
+            float dpi = Native.DetectDpiScale(IntPtr.Zero);
             _hookEngine = new MouseHookEngine(dpi);
             _hookEngine.SetTargets(DragTarget, DebounceTarget);
             _hookEngine.Start();
@@ -2058,11 +2112,29 @@ namespace PeriGuard
 
         public void ShowDashboard()
         {
+            float liveDpi = Native.DetectDpiScale(IntPtr.Zero);
+            if (_dashboard == null || _dashboard.IsDisposed || Math.Abs(_dashboard.ActiveDpi - liveDpi) > 0.05f)
+            {
+                if (_dashboard != null && !_dashboard.IsDisposed)
+                {
+                    try { _dashboard.Dispose(); } catch { }
+                }
+                _dashboard = new DashboardForm(this);
+            }
             _dashboard.RefreshView(GetOrderedDevices());
             if (!_dashboard.Visible) _dashboard.Show();
             if (_dashboard.WindowState == FormWindowState.Minimized) _dashboard.WindowState = FormWindowState.Normal;
             _dashboard.BringToFront();
             _dashboard.Activate();
+        }
+
+        public void RebuildDashboardForDpiChange()
+        {
+            if (_dashboard == null || _dashboard.IsDisposed) return;
+            bool wasVisible = _dashboard.Visible;
+            try { _dashboard.Dispose(); } catch { }
+            _dashboard = null;
+            if (wasVisible) ShowDashboard();
         }
 
         public void SetDragTarget(string target)
@@ -2229,48 +2301,80 @@ namespace PeriGuard
 
             if (IndividualTrayIcons && list.Count > 0)
             {
-                if (_mainTray != null) _mainTray.Visible = false;
+                if (_mainTray != null && _mainTray.Visible) _mainTray.Visible = false;
                 var activeKeys = new HashSet<string>(list.Select(x => x.Key));
                 foreach (var dead in _perDeviceIcons.Keys.Where(k => !activeKeys.Contains(k)).ToList())
                 {
                     var ni = _perDeviceIcons[dead];
                     ni.Visible = false; ni.Dispose();
                     _perDeviceIcons.Remove(dead);
+                    _lastDeviceIconSig.Remove(dead);
+                    _lastDeviceTip.Remove(dead);
                 }
                 foreach (var d in list)
                 {
                     NotifyIcon ni;
+                    bool created = false;
                     if (!_perDeviceIcons.TryGetValue(d.Key, out ni))
                     {
-                        ni = new NotifyIcon { Visible = true, ContextMenuStrip = _trayMenu };
+                        ni = new NotifyIcon { Visible = false, ContextMenuStrip = _trayMenu };
                         ni.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowDashboard(); };
                         _perDeviceIcons[d.Key] = ni;
+                        created = true;
                     }
                     string txt = d.Percent >= 0 ? d.Percent.ToString() : "--";
-                    SetTrayIconBitmap(ni, RenderBadgeTile(txt, d.BrandColor, d.Charging, d.Percent >= 0 && d.Percent <= 15 && !d.Charging, !d.Online));
+                    bool isLow = d.Percent >= 0 && d.Percent <= 15 && !d.Charging;
+                    bool isSleeping = !d.Online;
+                    string iconSig = txt + "|" + d.BrandColor.ToArgb() + "|" + (d.Charging ? "1" : "0") + "|" + (isLow ? "1" : "0") + "|" + (isSleeping ? "1" : "0");
+
+                    string prevSig;
+                    if (created || !_lastDeviceIconSig.TryGetValue(d.Key, out prevSig) || prevSig != iconSig)
+                    {
+                        SetTrayIconBitmap(ni, RenderBadgeTile(txt, d.BrandColor, d.Charging, isLow, isSleeping));
+                        _lastDeviceIconSig[d.Key] = iconSig;
+                    }
+
                     string tip = string.Format("{0}: {1}%{2}{3}",
                         d.ShortTag + (d.Kind == DeviceKind.Keyboard ? "键盘" : "鼠标"),
                         d.Percent >= 0 ? d.Percent.ToString() : "--",
                         d.Charging ? " ⚡充电中" : (d.Online ? "" : " (休眠)"),
                         d.VoltageMv > 0 ? " " + d.VoltageMv + "mV" : "");
-                    ni.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
-                    ni.Visible = true;
+                    if (tip.Length > 63) tip = tip.Substring(0, 63);
+                    string prevTip;
+                    if (created || !_lastDeviceTip.TryGetValue(d.Key, out prevTip) || prevTip != tip)
+                    {
+                        ni.Text = tip;
+                        _lastDeviceTip[d.Key] = tip;
+                    }
+                    if (!ni.Visible) ni.Visible = true;
                 }
             }
             else
             {
                 foreach (var ni in _perDeviceIcons.Values) { ni.Visible = false; ni.Dispose(); }
                 _perDeviceIcons.Clear();
+                _lastDeviceIconSig.Clear();
+                _lastDeviceTip.Clear();
                 EnsureMainTrayIcon();
-                _mainTray.Visible = true;
                 string summary = list.Count == 0
                     ? "PeriGuard: 未检测到无线外设"
                     : string.Join("\n", list.Select(d => d.ShortTag + ": " + (d.Percent >= 0 ? d.Percent + "%" : "--") + (d.Charging ? "⚡" : "")));
-                _mainTray.Text = summary.Length > 63 ? summary.Substring(0, 63) : summary;
-                SetTrayIconBitmap(_mainTray, RenderCompactMultiIcon(list));
+                if (summary.Length > 63) summary = summary.Substring(0, 63);
+                string mainSig = string.Join(";", list.Select(d => d.Key + ":" + d.Percent + ":" + d.BrandColor.ToArgb() + ":" + (d.Charging ? "1" : "0") + ":" + (d.Online ? "1" : "0")));
+                if (_lastMainIconSig != mainSig)
+                {
+                    SetTrayIconBitmap(_mainTray, RenderCompactMultiIcon(list));
+                    _lastMainIconSig = mainSig;
+                }
+                if (_lastMainTip != summary)
+                {
+                    _mainTray.Text = summary;
+                    _lastMainTip = summary;
+                }
+                if (!_mainTray.Visible) _mainTray.Visible = true;
             }
 
-            if (_dashboard.Visible) _dashboard.RefreshView(list);
+            if (_dashboard != null && !_dashboard.IsDisposed && _dashboard.Visible) _dashboard.RefreshView(list);
         }
 
         private static void SetTrayIconBitmap(NotifyIcon ni, Bitmap bmp)
@@ -2351,7 +2455,7 @@ namespace PeriGuard
             foreach (var ni in _perDeviceIcons.Values) { ni.Visible = false; ni.Dispose(); }
             _perDeviceIcons.Clear();
             if (_mainTray != null) { _mainTray.Visible = false; _mainTray.Dispose(); }
-            if (!_dashboard.IsDisposed) _dashboard.Dispose();
+            if (_dashboard != null && !_dashboard.IsDisposed) _dashboard.Dispose();
             ExitThread();
         }
     }
